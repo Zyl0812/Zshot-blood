@@ -1,0 +1,182 @@
+namespace native_sys.capture
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct MonitorInfo {
+    pub hmonitor: u64 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub sdr_white_nits: f32 = 80.0
+    pub dpi_scale: f32 = 1.0
+    pub is_hdr: u32 = 0
+    pub is_primary: u32 = 0
+    pub dxgi_allowed: u32 = 0
+    pub is_exclusive: u32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct FrameInfo {
+    pub frame_handle: u64 = 0
+    pub sdr_texture: u64 = 0
+    pub origin_x: i32 = 0
+    pub origin_y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub is_hdr: u32 = 0
+    pub used_dxgi_dup: u32 = 0
+}
+
+pub extern service CaptureSys {
+    fn init() -> u64 = "zshot_cap_init"
+    fn shutdown(ctx: u64) = "zshot_cap_shutdown"
+    fn warm_up(ctx: u64) = "zshot_cap_warm_up"
+    fn refresh_monitors(ctx: u64) = "zshot_cap_refresh_monitors"
+    fn d3d11_device(ctx: u64) -> u64 = "zshot_cap_d3d11_device"
+    fn d3d11_context(ctx: u64) -> u64 = "zshot_cap_d3d11_context"
+
+    fn enum_monitors(ctx: u64, mut out: [native_sys.capture.MonitorInfo]) -> u64 = "zshot_cap_enum_monitors"
+    fn monitor_from_foreground(ctx: u64) -> u64 = "zshot_cap_monitor_from_foreground"
+    fn monitor_from_point(sx: i32, sy: i32) -> u64 = "zshot_cap_monitor_from_point"
+
+    fn capture(ctx: u64, target_hmonitor: u64, mut out_info: native_sys.capture.FrameInfo) -> i32 = "zshot_cap_capture"
+    fn release_frame(frame_handle: u64) = "zshot_cap_release_frame"
+
+    fn read_bgra_region(
+        ctx: u64,
+        frame_handle: u64,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        mut dst: [u8],
+    ) -> u64 = "zshot_cap_read_bgra_region"
+
+    fn read_bgra_full(
+        ctx: u64,
+        frame_handle: u64,
+        mut dst: [u8],
+    ) -> u64 = "zshot_cap_read_bgra_full"
+
+    fn live_open(ctx: u64, hmonitor: u64) -> u64 = "zshot_cap_live_open"
+    fn live_close(live_handle: u64) = "zshot_cap_live_close"
+    fn live_grab_region(
+        ctx: u64,
+        live_handle: u64,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        mut dst: [u8],
+    ) -> u64 = "zshot_cap_live_grab_region"
+
+    fn warp_shader_test() -> i32 = "zshot_cap_warp_shader_test"
+}
+
+test "capture WARP golden precompiled DXBC white_lift and tonemap shader" {
+    provide { native_sys.capture.CaptureSys } {
+        assert native_sys.capture.CaptureSys.warp_shader_test() == 1i32
+    }
+}
+
+test "capture monitor enumeration and D3D11 device lifecycle" {
+    provide { native_sys.capture.CaptureSys } {
+        let ctx = native_sys.capture.CaptureSys.init()
+        assert ctx != 0u64
+        assert native_sys.capture.CaptureSys.d3d11_device(ctx) != 0u64
+        assert native_sys.capture.CaptureSys.d3d11_context(ctx) != 0u64
+
+        let mons: [native_sys.capture.MonitorInfo; 16] = [native_sys.capture.MonitorInfo {}; 16]
+        let n = native_sys.capture.CaptureSys.enum_monitors(ctx, mut mons)
+        assert n >= 1u64
+        assert mons[0].hmonitor != 0u64
+        assert mons[0].w > 0i32 && mons[0].h > 0i32
+        assert mons[0].sdr_white_nits >= 80.0
+        assert mons[0].dpi_scale >= 0.5
+
+        let fg = native_sys.capture.CaptureSys.monitor_from_foreground(ctx)
+        assert fg != 0u64
+        let pt = native_sys.capture.CaptureSys.monitor_from_point(mons[0].x + 10i32, mons[0].y + 10i32)
+        assert pt == mons[0].hmonitor
+
+        native_sys.capture.CaptureSys.shutdown(ctx)
+    }
+}
+
+test "capture warm persistent DXGI desktop capture latency and crop readback" {
+    provide { native_sys.capture.CaptureSys, native_sys.platform.PlatformSys } {
+        let ctx = native_sys.capture.CaptureSys.init()
+        assert ctx != 0u64
+        native_sys.capture.CaptureSys.warm_up(ctx)
+
+        let total_ns: u64 = 0u64
+        let max_ns: u64 = 0u64
+        let runs: u64 = 10u64
+        let saw_dxgi: u32 = 0u32
+        for i in 0..runs {
+            let info = native_sys.capture.FrameInfo {}
+            let t0 = native_sys.platform.PlatformSys.qpc_ns()
+            let ok = native_sys.capture.CaptureSys.capture(ctx, 0u64, mut info)
+            let t1 = native_sys.platform.PlatformSys.qpc_ns()
+            assert ok == 1i32
+            assert info.frame_handle != 0u64 && info.sdr_texture != 0u64
+            assert info.width > 0u32 && info.height > 0u32
+            if info.used_dxgi_dup == 1u32 { saw_dxgi += 1u32 }
+            let dt = t1 - t0
+            total_ns += dt
+            if dt > max_ns { max_ns = dt }
+
+            if i == 0u64 {
+                // Verify 64x64 pooled staging crop readback has forced opaque alpha=255
+                let crop: [u8; 16384] = [0u8; 16384]
+                let n = native_sys.capture.CaptureSys.read_bgra_region(ctx, info.frame_handle, 0u32, 0u32, 64u32, 64u32, mut crop)
+                assert n == 16384u64
+                assert crop[3] == 255u8 && crop[16383] == 255u8
+            }
+            native_sys.capture.CaptureSys.release_frame(info.frame_handle)
+        }
+        let avg_us = (total_ns / runs) / 1000u64
+        // Persistent warm capture must beat Rust's 18 ms WGC T2->T3 dramatically (budget < 10 ms avg)
+        assert avg_us < 10000u64 && saw_dxgi >= 1u32
+
+        native_sys.capture.CaptureSys.shutdown(ctx)
+    }
+}
+
+test "capture live session grab region for long-capture" {
+    provide { native_sys.capture.CaptureSys } {
+        let ctx = native_sys.capture.CaptureSys.init()
+        assert ctx != 0u64
+        let live = native_sys.capture.CaptureSys.live_open(ctx, 0u64)
+        assert live != 0u64
+        let crop: [u8; 16384] = [0u8; 16384]
+        let n = native_sys.capture.CaptureSys.live_grab_region(ctx, live, 0u32, 0u32, 64u32, 64u32, mut crop)
+        assert n == 16384u64 && crop[3] == 255u8
+        native_sys.capture.CaptureSys.live_close(live)
+        native_sys.capture.CaptureSys.shutdown(ctx)
+    }
+}
+
+test "capture 3 simultaneous live frames do not alias pooled sdr_texture" {
+    provide { native_sys.capture.CaptureSys } {
+        let ctx = native_sys.capture.CaptureSys.init()
+        assert ctx != 0u64
+        native_sys.capture.CaptureSys.warm_up(ctx)
+        let f0 = native_sys.capture.FrameInfo {}
+        let f1 = native_sys.capture.FrameInfo {}
+        let f2 = native_sys.capture.FrameInfo {}
+        assert native_sys.capture.CaptureSys.capture(ctx, 0u64, mut f0) == 1i32
+        assert native_sys.capture.CaptureSys.capture(ctx, 0u64, mut f1) == 1i32
+        assert native_sys.capture.CaptureSys.capture(ctx, 0u64, mut f2) == 1i32
+        assert f0.sdr_texture != 0u64 && f1.sdr_texture != 0u64 && f2.sdr_texture != 0u64
+        assert f0.sdr_texture != f1.sdr_texture
+        assert f1.sdr_texture != f2.sdr_texture
+        assert f0.sdr_texture != f2.sdr_texture
+        native_sys.capture.CaptureSys.release_frame(f2.frame_handle)
+        native_sys.capture.CaptureSys.release_frame(f1.frame_handle)
+        native_sys.capture.CaptureSys.release_frame(f0.frame_handle)
+        native_sys.capture.CaptureSys.shutdown(ctx)
+    }
+}

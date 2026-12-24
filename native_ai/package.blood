@@ -1,0 +1,19 @@
+Package {
+    name: "native_ai"
+    ffi: .Some { value: Ffi {
+        symbols: ["zshot_net_*", "zshot_ort_*"]
+        common: Link { include_dirs: ["include"] }
+        windows: Link {
+            c_sources: ["src/net_winhttp.cpp", "src/ort_bridge.cpp"]
+            include_dirs: ["include"]
+            c_flags: ["-std=c++20", "-Os", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: [
+                "kernel32",
+                "ole32",
+                "shell32",
+                "winhttp",
+                "runtimeobject",
+            ]
+        }
+    } }
+}

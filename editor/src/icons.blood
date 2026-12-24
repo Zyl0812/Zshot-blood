@@ -1,0 +1,727 @@
+namespace editor.icons
+
+// Pure-Blood vector path catalog for all 27 Zshot geometric SVG icons
+// (`assets/toolbar/*.svg` and `assets/settings/*.svg`), eliminating resvg/usvg/rustybuzz.
+// All icons share a 24x24 viewBox and 1.75px round-cap, round-join strokes.
+
+pub const VIEW_BOX: f32 = 24.0
+pub const DEFAULT_STROKE_WIDTH: f32 = 1.75
+
+/// Icon IDs matching the 27 geometric vector icons in `assets/toolbar/` and `assets/settings/`.
+@derive(Copy, Eq, Show)
+pub enum IconId {
+    Arrow
+    Cancel
+    Clear
+    Complete
+    LongCapture
+    Mosaic
+    Ocr
+    Pen
+    Pin
+    Rect
+    Redo
+    Save
+    Select
+    Text
+    Translate
+    Undo
+    Check
+    Chevron
+    Close
+    Copy
+    Folder
+    General
+    Hotkey
+    Info
+    Monitor
+    SettingsOcr
+    Screenshot
+}
+
+pub const ALL_ICONS: [editor.icons.IconId; 27] = [
+    .Arrow,
+    .Cancel,
+    .Clear,
+    .Complete,
+    .LongCapture,
+    .Mosaic,
+    .Ocr,
+    .Pen,
+    .Pin,
+    .Rect,
+    .Redo,
+    .Save,
+    .Select,
+    .Text,
+    .Translate,
+    .Undo,
+    .Check,
+    .Chevron,
+    .Close,
+    .Copy,
+    .Folder,
+    .General,
+    .Hotkey,
+    .Info,
+    .Monitor,
+    .SettingsOcr,
+    .Screenshot,
+]
+
+@derive(Eq, Show)
+pub enum VectorCmd {
+    Line { x0: f32, y0: f32, x1: f32, y1: f32 }
+    Rect { x: f32, y: f32, w: f32, h: f32, rx: f32, filled: bool, dashed: bool, dash_on: f32, dash_off: f32 }
+    Circle { cx: f32, cy: f32, r: f32, filled: bool }
+    Polyline { points: Vec<core.geom.Point>, closed: bool }
+    MoveTo { x: f32, y: f32 }
+    LineTo { x: f32, y: f32 }
+    CubicTo { cx1: f32, cy1: f32, cx2: f32, cy2: f32, x: f32, y: f32 }
+    Close
+}
+
+pub struct IconSpec {
+    pub id: editor.icons.IconId
+    pub view_box: f32 = 24.0
+    pub stroke_width: f32 = 1.75
+    pub commands: Vec<editor.icons.VectorCmd> = []
+}
+
+pub fn icon_count() -> u32 { 27u32 }
+
+pub fn IconId.index(id: editor.icons.IconId) -> u32 {
+    match id {
+        .Arrow => 0u32
+        .Cancel => 1u32
+        .Clear => 2u32
+        .Complete => 3u32
+        .LongCapture => 4u32
+        .Mosaic => 5u32
+        .Ocr => 6u32
+        .Pen => 7u32
+        .Pin => 8u32
+        .Rect => 9u32
+        .Redo => 10u32
+        .Save => 11u32
+        .Select => 12u32
+        .Text => 13u32
+        .Translate => 14u32
+        .Undo => 15u32
+        .Check => 16u32
+        .Chevron => 17u32
+        .Close => 18u32
+        .Copy => 19u32
+        .Folder => 20u32
+        .General => 21u32
+        .Hotkey => 22u32
+        .Info => 23u32
+        .Monitor => 24u32
+        .SettingsOcr => 25u32
+        .Screenshot => 26u32
+    }
+}
+
+pub fn IconId.from_index(idx: u32) -> Option<editor.icons.IconId> {
+    if idx.to_u64() >= 27u64 {
+        return .None
+    }
+    .Some(ALL_ICONS[idx.to_u64()])
+}
+
+pub fn IconId.asset_path(id: editor.icons.IconId) -> str {
+    match id {
+        .Arrow => "toolbar/arrow.svg"
+        .Cancel => "toolbar/cancel.svg"
+        .Clear => "toolbar/clear.svg"
+        .Complete => "toolbar/complete.svg"
+        .LongCapture => "toolbar/longCapture.svg"
+        .Mosaic => "toolbar/mosaic.svg"
+        .Ocr => "toolbar/ocr.svg"
+        .Pen => "toolbar/pen.svg"
+        .Pin => "toolbar/pin.svg"
+        .Rect => "toolbar/rect.svg"
+        .Redo => "toolbar/redo.svg"
+        .Save => "toolbar/save.svg"
+        .Select => "toolbar/select.svg"
+        .Text => "toolbar/text.svg"
+        .Translate => "toolbar/translate.svg"
+        .Undo => "toolbar/undo.svg"
+        .Check => "settings/check.svg"
+        .Chevron => "settings/chevron.svg"
+        .Close => "settings/close.svg"
+        .Copy => "settings/copy.svg"
+        .Folder => "settings/folder.svg"
+        .General => "settings/general.svg"
+        .Hotkey => "settings/hotkey.svg"
+        .Info => "settings/info.svg"
+        .Monitor => "settings/monitor.svg"
+        .SettingsOcr => "settings/ocr.svg"
+        .Screenshot => "settings/screenshot.svg"
+    }
+}
+
+pub fn IconId.from_asset_path(path: str) -> Option<editor.icons.IconId> {
+    match path {
+        "toolbar/arrow.svg" => .Some(.Arrow)
+        "toolbar/cancel.svg" => .Some(.Cancel)
+        "toolbar/clear.svg" => .Some(.Clear)
+        "toolbar/complete.svg" => .Some(.Complete)
+        "toolbar/longCapture.svg" => .Some(.LongCapture)
+        "toolbar/mosaic.svg" => .Some(.Mosaic)
+        "toolbar/ocr.svg" => .Some(.Ocr)
+        "toolbar/pen.svg" => .Some(.Pen)
+        "toolbar/pin.svg" => .Some(.Pin)
+        "toolbar/rect.svg" => .Some(.Rect)
+        "toolbar/redo.svg" => .Some(.Redo)
+        "toolbar/save.svg" => .Some(.Save)
+        "toolbar/select.svg" => .Some(.Select)
+        "toolbar/text.svg" => .Some(.Text)
+        "toolbar/translate.svg" => .Some(.Translate)
+        "toolbar/undo.svg" => .Some(.Undo)
+        "settings/check.svg" => .Some(.Check)
+        "settings/chevron.svg" => .Some(.Chevron)
+        "settings/close.svg" => .Some(.Close)
+        "settings/copy.svg" => .Some(.Copy)
+        "settings/folder.svg" => .Some(.Folder)
+        "settings/general.svg" => .Some(.General)
+        "settings/hotkey.svg" => .Some(.Hotkey)
+        "settings/info.svg" => .Some(.Info)
+        "settings/monitor.svg" => .Some(.Monitor)
+        "settings/ocr.svg" => .Some(.SettingsOcr)
+        "settings/screenshot.svg" => .Some(.Screenshot)
+        _ => .None
+    }
+}
+
+priv fn pt(x: f32, y: f32) -> core.geom.Point {
+    core.geom.Point { x, y }
+}
+
+priv fn stroke_rect(x: f32, y: f32, w: f32, h: f32, rx: f32) -> editor.icons.VectorCmd {
+    .Rect { x, y, w, h, rx, filled: false, dashed: false, dash_on: 0.0, dash_off: 0.0 }
+}
+
+priv fn fill_rect(x: f32, y: f32, w: f32, h: f32, rx: f32) -> editor.icons.VectorCmd {
+    .Rect { x, y, w, h, rx, filled: true, dashed: false, dash_on: 0.0, dash_off: 0.0 }
+}
+
+priv fn dash_rect(x: f32, y: f32, w: f32, h: f32, rx: f32, on: f32, off: f32) -> editor.icons.VectorCmd {
+    .Rect { x, y, w, h, rx, filled: false, dashed: true, dash_on: on, dash_off: off }
+}
+
+/// Converts an SVG elliptical arc (x_axis_rotation = 0, rx == ry == r) from (x1, y1)
+/// to (x2, y2) into 1..4 exact cubic Bezier segments using the W3C SVG F.6.5/F.6.6 formula.
+priv fn push_svg_arc(
+    mut cmds: Vec<editor.icons.VectorCmd>,
+    x1: f64,
+    y1: f64,
+    r_in: f64,
+    large_arc: bool,
+    sweep: bool,
+    x2: f64,
+    y2: f64,
+) {
+    let dx2 = (x1 - x2) * 0.5
+    let dy2 = (y1 - y2) * 0.5
+    let d2 = dx2 * dx2 + dy2 * dy2
+    if d2 <= 1e-12 {
+        return
+    }
+    let r = std.f64.abs(r_in)
+    let r2 = r * r
+    let scale = if r2 < d2 { std.f64.sqrt(d2 / r2) } else { 1.0 }
+    let rad = r * scale
+    let rad2 = rad * rad
+    let num = std.f64.max(rad2 - d2, 0.0)
+    let coef_mag = std.f64.sqrt(num / d2)
+    let coef = if large_arc == sweep { -coef_mag } else { coef_mag }
+    let cxp = coef * dy2
+    let cyp = -coef * dx2
+    let cx = cxp + (x1 + x2) * 0.5
+    let cy = cyp + (y1 + y2) * 0.5
+
+    let theta1 = std.f64.atan2(y1 - cy, x1 - cx)
+    let theta2 = std.f64.atan2(y2 - cy, x2 - cx)
+    let dtheta = theta2 - theta1
+    if sweep && dtheta < 0.0 {
+        dtheta += std.f64.TAU
+    } else if !sweep && dtheta > 0.0 {
+        dtheta -= std.f64.TAU
+    }
+
+    let segs_f = std.f64.ceil(std.f64.abs(dtheta) / std.f64.HALF_PI)
+    let segs: u64 = if segs_f < 1.0 { 1u64 } else { segs_f.to_u64() }
+    let step = dtheta / segs.to_f64()
+    let alpha = (4.0 / 3.0) * std.f64.tan(step * 0.25)
+
+    for i in 0u64..segs {
+        let a0 = theta1 + step * i.to_f64()
+        let a1 = a0 + step
+        let (s0, c0) = std.f64.sin_cos(a0)
+        let (s1, c1) = std.f64.sin_cos(a1)
+        let p0x = cx + rad * c0
+        let p0y = cy + rad * s0
+        let p1x = cx + rad * c1
+        let p1y = cy + rad * s1
+        let c1x = p0x - alpha * rad * s0
+        let c1y = p0y + alpha * rad * c0
+        let c2x = p1x + alpha * rad * s1
+        let c2y = p1y - alpha * rad * c1
+        cmds.push(.CubicTo {
+            cx1: c1x.to_f32(),
+            cy1: c1y.to_f32(),
+            cx2: c2x.to_f32(),
+            cy2: c2y.to_f32(),
+            x: p1x.to_f32(),
+            y: p1y.to_f32(),
+        })
+    }
+}
+
+/// Evaluates a cubic Bezier curve at parameter `t` in [0, 1].
+pub fn eval_cubic(
+    p0: core.geom.Point,
+    p1: core.geom.Point,
+    p2: core.geom.Point,
+    p3: core.geom.Point,
+    t: f32,
+) -> core.geom.Point {
+    let u = 1.0 - t
+    let uu = u * u
+    let uuu = uu * u
+    let tt = t * t
+    let ttt = tt * t
+    let x = uuu * p0.x + 3.0 * uu * t * p1.x + 3.0 * u * tt * p2.x + ttt * p3.x
+    let y = uuu * p0.y + 3.0 * uu * t * p1.y + 3.0 * u * tt * p2.y + ttt * p3.y
+    core.geom.Point { x, y }
+}
+
+/// Flattens a cubic Bezier curve into `steps` line endpoints (excluding `p0`).
+pub fn flatten_cubic(
+    p0: core.geom.Point,
+    p1: core.geom.Point,
+    p2: core.geom.Point,
+    p3: core.geom.Point,
+    steps: u32,
+) -> Vec<core.geom.Point> {
+    let n = if steps < 1u32 { 1u32 } else { steps }
+    let out: Vec<core.geom.Point> = Vec.with_capacity(n.to_u64())
+    for i in 1u32..=n {
+        let t = i.to_f32() / n.to_f32()
+        out.push(eval_cubic(p0, p1, p2, p3, t))
+    }
+    out
+}
+
+/// Returns the vector path specification for any of the 27 Zshot icons.
+pub fn icon_spec(id: editor.icons.IconId) -> editor.icons.IconSpec {
+    let cmds: Vec<editor.icons.VectorCmd> = []
+    match id {
+        .Arrow => {
+            // <path d="M7 17 16.5 7.5"/>
+            // <path d="M10 7.5h6.5V14"/>
+            cmds.push(.Line { x0: 7.0, y0: 17.0, x1: 16.5, y1: 7.5 })
+            cmds.push(.Polyline {
+                points: [pt(10.0, 7.5), pt(16.5, 7.5), pt(16.5, 14.0)],
+                closed: false,
+            })
+        }
+        .Cancel => {
+            // <path d="M7 7 17 17"/><path d="M17 7 7 17"/>
+            cmds.push(.Line { x0: 7.0, y0: 7.0, x1: 17.0, y1: 17.0 })
+            cmds.push(.Line { x0: 17.0, y0: 7.0, x1: 7.0, y1: 17.0 })
+        }
+        .Clear => {
+            // <path d="M7.5 8.5h9l-.7 9.4a1.6 1.6 0 0 1-1.6 1.4H9.8a1.6 1.6 0 0 1-1.6-1.4L7.5 8.5z"/>
+            cmds.push(.MoveTo { x: 7.5, y: 8.5 })
+            cmds.push(.LineTo { x: 16.5, y: 8.5 })
+            cmds.push(.LineTo { x: 15.8, y: 17.9 })
+            push_svg_arc(mut cmds, 15.8, 17.9, 1.6, false, true, 14.2, 19.3)
+            cmds.push(.LineTo { x: 9.8, y: 19.3 })
+            push_svg_arc(mut cmds, 9.8, 19.3, 1.6, false, true, 8.2, 17.9)
+            cmds.push(.LineTo { x: 7.5, y: 8.5 })
+            cmds.push(.Close)
+            // <path d="M6.5 8.5h11"/>
+            cmds.push(.Line { x0: 6.5, y0: 8.5, x1: 17.5, y1: 8.5 })
+            // <path d="M10 8.5V7.2A1.2 1.2 0 0 1 11.2 6h1.6A1.2 1.2 0 0 1 14 7.2v1.3"/>
+            cmds.push(.MoveTo { x: 10.0, y: 8.5 })
+            cmds.push(.LineTo { x: 10.0, y: 7.2 })
+            push_svg_arc(mut cmds, 10.0, 7.2, 1.2, false, true, 11.2, 6.0)
+            cmds.push(.LineTo { x: 12.8, y: 6.0 })
+            push_svg_arc(mut cmds, 12.8, 6.0, 1.2, false, true, 14.0, 7.2)
+            cmds.push(.LineTo { x: 14.0, y: 8.5 })
+        }
+        .Complete => {
+            // <path d="M6.5 12.2 10.3 16 17.5 8"/>
+            cmds.push(.Polyline {
+                points: [pt(6.5, 12.2), pt(10.3, 16.0), pt(17.5, 8.0)],
+                closed: false,
+            })
+        }
+        .LongCapture => {
+            // <rect x="6" y="2.5" width="12" height="13.5" rx="1.5" stroke-dasharray="3 2.5"/>
+            // <path d="M12 17.5v4"/><path d="M9.5 19.5 12 22l2.5-2.5"/>
+            cmds.push(dash_rect(6.0, 2.5, 12.0, 13.5, 1.5, 3.0, 2.5))
+            cmds.push(.Line { x0: 12.0, y0: 17.5, x1: 12.0, y1: 21.5 })
+            cmds.push(.Polyline {
+                points: [pt(9.5, 19.5), pt(12.0, 22.0), pt(14.5, 19.5)],
+                closed: false,
+            })
+        }
+        .Mosaic => {
+            // Two filled squares + outer rounded border + cross hair
+            cmds.push(fill_rect(5.9, 5.9, 5.5, 5.5, 0.8))
+            cmds.push(fill_rect(12.6, 12.6, 5.5, 5.5, 0.8))
+            cmds.push(stroke_rect(5.0, 5.0, 14.0, 14.0, 2.25))
+            cmds.push(.Line { x0: 12.0, y0: 5.0, x1: 12.0, y1: 19.0 })
+            cmds.push(.Line { x0: 5.0, y0: 12.0, x1: 19.0, y1: 12.0 })
+        }
+        .Ocr => {
+            // 4 corner brackets (r=1.5) + T glyph
+            cmds.push(.MoveTo { x: 4.0, y: 8.0 })
+            cmds.push(.LineTo { x: 4.0, y: 5.5 })
+            push_svg_arc(mut cmds, 4.0, 5.5, 1.5, false, true, 5.5, 4.0)
+            cmds.push(.LineTo { x: 8.0, y: 4.0 })
+
+            cmds.push(.MoveTo { x: 16.0, y: 4.0 })
+            cmds.push(.LineTo { x: 18.5, y: 4.0 })
+            push_svg_arc(mut cmds, 18.5, 4.0, 1.5, false, true, 20.0, 5.5)
+            cmds.push(.LineTo { x: 20.0, y: 8.0 })
+
+            cmds.push(.MoveTo { x: 20.0, y: 16.0 })
+            cmds.push(.LineTo { x: 20.0, y: 18.5 })
+            push_svg_arc(mut cmds, 20.0, 18.5, 1.5, false, true, 18.5, 20.0)
+            cmds.push(.LineTo { x: 16.0, y: 20.0 })
+
+            cmds.push(.MoveTo { x: 8.0, y: 20.0 })
+            cmds.push(.LineTo { x: 5.5, y: 20.0 })
+            push_svg_arc(mut cmds, 5.5, 20.0, 1.5, false, true, 4.0, 18.5)
+            cmds.push(.LineTo { x: 4.0, y: 16.0 })
+
+            cmds.push(.Line { x0: 8.5, y0: 9.0, x1: 15.5, y1: 9.0 })
+            cmds.push(.Line { x0: 12.0, y0: 9.0, x1: 12.0, y1: 15.0 })
+        }
+        .Pen => {
+            // <path d="M15.6 5.4 18.6 8.4 9.4 17.6H6.4v-3z"/>
+            // <path d="M14.2 6.8 17.2 9.8"/>
+            cmds.push(.Polyline {
+                points: [
+                    pt(15.6, 5.4),
+                    pt(18.6, 8.4),
+                    pt(9.4, 17.6),
+                    pt(6.4, 17.6),
+                    pt(6.4, 14.6),
+                ],
+                closed: true,
+            })
+            cmds.push(.Line { x0: 14.2, y0: 6.8, x1: 17.2, y1: 9.8 })
+        }
+        .Pin => {
+            // <circle cx="14.5" cy="7" r="3.5"/><path d="M12 9.5 4.5 20.5"/>
+            cmds.push(.Circle { cx: 14.5, cy: 7.0, r: 3.5, filled: false })
+            cmds.push(.Line { x0: 12.0, y0: 9.5, x1: 4.5, y1: 20.5 })
+        }
+        .Rect => {
+            // <rect x="5" y="6.5" width="14" height="11" rx="2.25"/>
+            cmds.push(stroke_rect(5.0, 6.5, 14.0, 11.0, 2.25))
+        }
+        .Redo => {
+            // <path d="M16 12H19L16.6 9.4"/>
+            // <path d="M18.8 12A7 7 0 1 1 15.5 6"/>
+            cmds.push(.Polyline {
+                points: [pt(16.0, 12.0), pt(19.0, 12.0), pt(16.6, 9.4)],
+                closed: false,
+            })
+            cmds.push(.MoveTo { x: 18.8, y: 12.0 })
+            push_svg_arc(mut cmds, 18.8, 12.0, 7.0, true, true, 15.5, 6.0)
+        }
+        .Save => {
+            // <path d="M12 5.5v9"/><path d="M8.5 11 12 14.5 15.5 11"/><path d="M6.5 18.5h11"/>
+            cmds.push(.Line { x0: 12.0, y0: 5.5, x1: 12.0, y1: 14.5 })
+            cmds.push(.Polyline {
+                points: [pt(8.5, 11.0), pt(12.0, 14.5), pt(15.5, 11.0)],
+                closed: false,
+            })
+            cmds.push(.Line { x0: 6.5, y0: 18.5, x1: 17.5, y1: 18.5 })
+        }
+        .Select => {
+            // <path d="M7 5.2 17.4 13.4l-4.6.4 2.7 6.2-2.1.9-2.7-6.2-3.7 3.1z"/>
+            cmds.push(.Polyline {
+                points: [
+                    pt(7.0, 5.2),
+                    pt(17.4, 13.4),
+                    pt(12.8, 13.8),
+                    pt(15.5, 20.0),
+                    pt(13.4, 20.9),
+                    pt(10.7, 14.7),
+                    pt(7.0, 17.8),
+                ],
+                closed: true,
+            })
+        }
+        .Text => {
+            // <path d="M8 6.5h8"/><path d="M12 6.5v11"/><path d="M8 17.5h8"/>
+            cmds.push(.Line { x0: 8.0, y0: 6.5, x1: 16.0, y1: 6.5 })
+            cmds.push(.Line { x0: 12.0, y0: 6.5, x1: 12.0, y1: 17.5 })
+            cmds.push(.Line { x0: 8.0, y0: 17.5, x1: 16.0, y1: 17.5 })
+        }
+        .Translate => {
+            // <path d="M3.5 5.5h8"/><path d="M7.5 4v1.5"/>
+            // <path d="M9.5 5.5c0 3.5-2.5 6.5-6 8"/>
+            // <path d="M5.5 9c1 2 2.6 3.4 4.5 4"/>
+            // <path d="M12.5 20l4-9 4 9"/><path d="M13.9 17h5.2"/>
+            cmds.push(.Line { x0: 3.5, y0: 5.5, x1: 11.5, y1: 5.5 })
+            cmds.push(.Line { x0: 7.5, y0: 4.0, x1: 7.5, y1: 5.5 })
+            cmds.push(.MoveTo { x: 9.5, y: 5.5 })
+            cmds.push(.CubicTo { cx1: 9.5, cy1: 9.0, cx2: 7.0, cy2: 12.0, x: 3.5, y: 13.5 })
+            cmds.push(.MoveTo { x: 5.5, y: 9.0 })
+            cmds.push(.CubicTo { cx1: 6.5, cy1: 11.0, cx2: 8.1, cy2: 12.4, x: 10.0, y: 13.0 })
+            cmds.push(.Polyline {
+                points: [pt(12.5, 20.0), pt(16.5, 11.0), pt(20.5, 20.0)],
+                closed: false,
+            })
+            cmds.push(.Line { x0: 13.9, y0: 17.0, x1: 19.1, y1: 17.0 })
+        }
+        .Undo => {
+            // <path d="M8 12H5L7.4 9.4"/>
+            // <path d="M5.2 12A7 7 0 1 0 8.5 6"/>
+            cmds.push(.Polyline {
+                points: [pt(8.0, 12.0), pt(5.0, 12.0), pt(7.4, 9.4)],
+                closed: false,
+            })
+            cmds.push(.MoveTo { x: 5.2, y: 12.0 })
+            push_svg_arc(mut cmds, 5.2, 12.0, 7.0, true, false, 8.5, 6.0)
+        }
+        .Check => {
+            // <path d="M4 12.5l5.5 5.5L20 6.5"/>
+            cmds.push(.Polyline {
+                points: [pt(4.0, 12.5), pt(9.5, 18.0), pt(20.0, 6.5)],
+                closed: false,
+            })
+        }
+        .Chevron => {
+            // <path d="M5 9l7 7 7-7"/>
+            cmds.push(.Polyline {
+                points: [pt(5.0, 9.0), pt(12.0, 16.0), pt(19.0, 9.0)],
+                closed: false,
+            })
+        }
+        .Close => {
+            // <path d="M6 6l12 12"/><path d="M18 6L6 18"/>
+            cmds.push(.Line { x0: 6.0, y0: 6.0, x1: 18.0, y1: 18.0 })
+            cmds.push(.Line { x0: 18.0, y0: 6.0, x1: 6.0, y1: 18.0 })
+        }
+        .Copy => {
+            // <rect x="9" y="9" width="12" height="12" rx="2"/>
+            // <path d="M15 5H5a2 2 0 0 0-2 2v10"/>
+            cmds.push(stroke_rect(9.0, 9.0, 12.0, 12.0, 2.0))
+            cmds.push(.MoveTo { x: 15.0, y: 5.0 })
+            cmds.push(.LineTo { x: 5.0, y: 5.0 })
+            push_svg_arc(mut cmds, 5.0, 5.0, 2.0, false, false, 3.0, 7.0)
+            cmds.push(.LineTo { x: 3.0, y: 17.0 })
+        }
+        .Folder => {
+            // <path d="M3 7.5a2 2 0 0 1 2-2h3.6l2 2.4H19a2 2 0 0 1 2 2v7.6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+            cmds.push(.MoveTo { x: 3.0, y: 7.5 })
+            push_svg_arc(mut cmds, 3.0, 7.5, 2.0, false, true, 5.0, 5.5)
+            cmds.push(.LineTo { x: 8.6, y: 5.5 })
+            cmds.push(.LineTo { x: 10.6, y: 7.9 })
+            cmds.push(.LineTo { x: 19.0, y: 7.9 })
+            push_svg_arc(mut cmds, 19.0, 7.9, 2.0, false, true, 21.0, 9.9)
+            cmds.push(.LineTo { x: 21.0, y: 17.5 })
+            push_svg_arc(mut cmds, 21.0, 17.5, 2.0, false, true, 19.0, 19.5)
+            cmds.push(.LineTo { x: 5.0, y: 19.5 })
+            push_svg_arc(mut cmds, 5.0, 19.5, 2.0, false, true, 3.0, 17.5)
+            cmds.push(.Close)
+        }
+        .General => {
+            // <circle cx="12" cy="12" r="3"/> + 8 radial rays
+            cmds.push(.Circle { cx: 12.0, cy: 12.0, r: 3.0, filled: false })
+            cmds.push(.Line { x0: 12.0, y0: 2.5, x1: 12.0, y1: 4.5 })
+            cmds.push(.Line { x0: 12.0, y0: 19.5, x1: 12.0, y1: 21.5 })
+            cmds.push(.Line { x0: 4.9, y0: 4.9, x1: 6.3, y1: 6.3 })
+            cmds.push(.Line { x0: 17.7, y0: 17.7, x1: 19.1, y1: 19.1 })
+            cmds.push(.Line { x0: 2.5, y0: 12.0, x1: 4.5, y1: 12.0 })
+            cmds.push(.Line { x0: 19.5, y0: 12.0, x1: 21.5, y1: 12.0 })
+            cmds.push(.Line { x0: 4.9, y0: 19.1, x1: 6.3, y1: 17.7 })
+            cmds.push(.Line { x0: 17.7, y0: 6.3, x1: 19.1, y1: 4.9 })
+        }
+        .Hotkey => {
+            // <rect x="2" y="6" width="20" height="12" rx="2"/> + 4 key dots + spacebar
+            cmds.push(stroke_rect(2.0, 6.0, 20.0, 12.0, 2.0))
+            cmds.push(.Line { x0: 6.5, y0: 10.0, x1: 6.51, y1: 10.0 })
+            cmds.push(.Line { x0: 10.0, y0: 10.0, x1: 10.01, y1: 10.0 })
+            cmds.push(.Line { x0: 13.5, y0: 10.0, x1: 13.51, y1: 10.0 })
+            cmds.push(.Line { x0: 17.5, y0: 10.0, x1: 17.51, y1: 10.0 })
+            cmds.push(.Line { x0: 8.0, y0: 14.0, x1: 16.0, y1: 14.0 })
+        }
+        .Info => {
+            // <circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><path d="M12 7.8v.01"/>
+            cmds.push(.Circle { cx: 12.0, cy: 12.0, r: 9.0, filled: false })
+            cmds.push(.Line { x0: 12.0, y0: 11.0, x1: 12.0, y1: 16.5 })
+            cmds.push(.Line { x0: 12.0, y0: 7.8, x1: 12.0, y1: 7.81 })
+        }
+        .Monitor => {
+            // <rect x="2.5" y="4.5" width="19" height="15" rx="2"/>
+            cmds.push(stroke_rect(2.5, 4.5, 19.0, 15.0, 2.0))
+        }
+        .SettingsOcr => {
+            // 4 corner brackets (r=2) + 3 text lines
+            cmds.push(.MoveTo { x: 3.0, y: 7.0 })
+            cmds.push(.LineTo { x: 3.0, y: 5.0 })
+            push_svg_arc(mut cmds, 3.0, 5.0, 2.0, false, true, 5.0, 3.0)
+            cmds.push(.LineTo { x: 7.0, y: 3.0 })
+
+            cmds.push(.MoveTo { x: 17.0, y: 3.0 })
+            cmds.push(.LineTo { x: 19.0, y: 3.0 })
+            push_svg_arc(mut cmds, 19.0, 3.0, 2.0, false, true, 21.0, 5.0)
+            cmds.push(.LineTo { x: 21.0, y: 7.0 })
+
+            cmds.push(.MoveTo { x: 21.0, y: 17.0 })
+            cmds.push(.LineTo { x: 21.0, y: 19.0 })
+            push_svg_arc(mut cmds, 21.0, 19.0, 2.0, false, true, 19.0, 21.0)
+            cmds.push(.LineTo { x: 17.0, y: 21.0 })
+
+            cmds.push(.MoveTo { x: 7.0, y: 21.0 })
+            cmds.push(.LineTo { x: 5.0, y: 21.0 })
+            push_svg_arc(mut cmds, 5.0, 21.0, 2.0, false, true, 3.0, 19.0)
+            cmds.push(.LineTo { x: 3.0, y: 17.0 })
+
+            cmds.push(.Line { x0: 7.5, y0: 9.0, x1: 16.5, y1: 9.0 })
+            cmds.push(.Line { x0: 7.5, y0: 12.5, x1: 16.5, y1: 12.5 })
+            cmds.push(.Line { x0: 7.5, y0: 16.0, x1: 13.0, y1: 16.0 })
+        }
+        .Screenshot => {
+            // <path d="M6 2v12a2 2 0 0 0 2 2h12"/>
+            // <path d="M2 6h12a2 2 0 0 1 2 2v12"/>
+            cmds.push(.MoveTo { x: 6.0, y: 2.0 })
+            cmds.push(.LineTo { x: 6.0, y: 14.0 })
+            push_svg_arc(mut cmds, 6.0, 14.0, 2.0, false, false, 8.0, 16.0)
+            cmds.push(.LineTo { x: 20.0, y: 16.0 })
+
+            cmds.push(.MoveTo { x: 2.0, y: 6.0 })
+            cmds.push(.LineTo { x: 14.0, y: 6.0 })
+            push_svg_arc(mut cmds, 14.0, 6.0, 2.0, false, true, 16.0, 8.0)
+            cmds.push(.LineTo { x: 16.0, y: 20.0 })
+        }
+    }
+    editor.icons.IconSpec {
+        id,
+        view_box: VIEW_BOX,
+        stroke_width: DEFAULT_STROKE_WIDTH,
+        commands: cmds,
+    }
+}
+
+// --- Tests ---
+
+priv fn assert_coord_in_viewbox(v: f32) {
+    assert v >= 0.0 && v <= 24.0
+}
+
+test "icon catalog count" {
+    assert editor.icons.icon_count() == 27u32
+    assert editor.icons.ALL_ICONS.len() == 27u64
+}
+
+test "all 27 icons round-trip index and asset path" {
+    for i in 0u64..27u64 {
+        let id = editor.icons.ALL_ICONS[i]
+        assert id.index() == i.to_u32()
+        assert editor.icons.IconId.from_index(i.to_u32()) == .Some(id)
+        let path = id.asset_path()
+        assert !path.is_empty()
+        assert editor.icons.IconId.from_asset_path(path) == .Some(id)
+    }
+    assert editor.icons.IconId.from_index(27u32).is_none()
+    assert editor.icons.IconId.from_asset_path("toolbar/missing.svg").is_none()
+}
+
+test "all 27 icon specs have valid in-bounds vector commands" {
+    for i in 0u64..27u64 {
+        let id = editor.icons.ALL_ICONS[i]
+        let spec = editor.icons.icon_spec(id)
+        assert spec.view_box == 24.0
+        assert spec.stroke_width == 1.75
+        assert !spec.commands.is_empty()
+        for cmd in spec.commands {
+            match cmd {
+                .Line { x0, y0, x1, y1 } => {
+                    assert_coord_in_viewbox(x0)
+                    assert_coord_in_viewbox(y0)
+                    assert_coord_in_viewbox(x1)
+                    assert_coord_in_viewbox(y1)
+                }
+                .Rect { x, y, w, h, rx, .. } => {
+                    assert_coord_in_viewbox(x)
+                    assert_coord_in_viewbox(y)
+                    assert_coord_in_viewbox(x + w)
+                    assert_coord_in_viewbox(y + h)
+                    assert rx >= 0.0
+                }
+                .Circle { cx, cy, r, .. } => {
+                    assert_coord_in_viewbox(cx - r)
+                    assert_coord_in_viewbox(cy - r)
+                    assert_coord_in_viewbox(cx + r)
+                    assert_coord_in_viewbox(cy + r)
+                }
+                .Polyline { points, .. } => {
+                    assert points.len() >= 2u64
+                    for p in points {
+                        assert_coord_in_viewbox(p.x)
+                        assert_coord_in_viewbox(p.y)
+                    }
+                }
+                .MoveTo { x, y } => {
+                    assert_coord_in_viewbox(x)
+                    assert_coord_in_viewbox(y)
+                }
+                .LineTo { x, y } => {
+                    assert_coord_in_viewbox(x)
+                    assert_coord_in_viewbox(y)
+                }
+                .CubicTo { x, y, .. } => {
+                    // Endpoints must lie inside the 24x24 viewBox (control points may extend slightly).
+                    assert_coord_in_viewbox(x)
+                    assert_coord_in_viewbox(y)
+                }
+                .Close => {}
+            }
+        }
+    }
+}
+
+test "undo and redo arcs are mirror images and end at exact SVG targets" {
+    let redo = editor.icons.icon_spec(.Redo)
+    let undo = editor.icons.icon_spec(.Undo)
+    // Both have polyline + MoveTo + 4 cubic arc segments (total 6 commands).
+    assert redo.commands.len() == 6u64
+    assert undo.commands.len() == 6u64
+    match redo.commands[5u64] {
+        .CubicTo { x, y, .. } => {
+            assert std.f32.abs(x - 15.5) < 0.01
+            assert std.f32.abs(y - 6.0) < 0.01
+        }
+        _ => assert false
+    }
+    match undo.commands[5u64] {
+        .CubicTo { x, y, .. } => {
+            assert std.f32.abs(x - 8.5) < 0.01
+            assert std.f32.abs(y - 6.0) < 0.01
+        }
+        _ => assert false
+    }
+}
+
+test "flatten cubic hits endpoints" {
+    let p0 = core.geom.Point { x: 9.5, y: 5.5 }
+    let p1 = core.geom.Point { x: 9.5, y: 9.0 }
+    let p2 = core.geom.Point { x: 7.0, y: 12.0 }
+    let p3 = core.geom.Point { x: 3.5, y: 13.5 }
+    let pts = editor.icons.flatten_cubic(p0, p1, p2, p3, 8u32)
+    assert pts.len() == 8u64
+    let last = pts[7u64]
+    assert std.f32.abs(last.x - 3.5) < 0.001
+    assert std.f32.abs(last.y - 13.5) < 0.001
+}

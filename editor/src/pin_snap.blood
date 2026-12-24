@@ -1,0 +1,1454 @@
+namespace editor.pin_snap
+
+// Pure geometry & composition behind pin stitching, cursor-anchored wheel zoom,
+// hysteresis snap (12px attach / 20px detach), Alt bypass, Ctrl+D detach,
+// uniform native & mixed-scale resampled group composition (16384px cap),
+// transparent PNG vs white DIB gap flattening, and cross-seam annotation
+// flatten+slice back onto member pins.
+// Exact parity with `crates/zshot/src/{pin_snap.rs, pin_edit.rs, pin.rs}`.
+
+pub const MAX_CANVAS_SIDE: i32 = 16384
+pub const SNAP_ATTACH_PX: i32 = 12
+pub const SNAP_DETACH_PX: i32 = 20
+pub const MIN_SHARED_EDGE: i32 = 16
+pub const MAX_OVERLAP: f32 = 0.5
+pub const MIN_ZOOM: f32 = 0.05
+pub const MAX_ZOOM: f32 = 10.0
+pub const ZOOM_STEP: f32 = 1.1
+pub const MIN_PIN_SIDE_PX: f32 = 24.0
+pub const BUTTON_MIN_SIDE: f32 = 48.0
+
+@derive(Copy, Eq, Show)
+pub enum Side {
+    Left
+    Right
+    Top
+    Bottom
+}
+
+/// One existing pin as seen by the snap search.
+@derive(Copy, Eq, Show)
+pub struct Tile {
+    pub id: u64
+    pub rect: core.geom.IRect
+    pub group: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Snap {
+    /// Where the moving rect lands.
+    pub rect: core.geom.IRect
+    /// Index into the `tiles` slice passed to `find_snap`.
+    pub target: u64
+    /// `tiles[target].id` for convenience.
+    pub target_id: u64
+    pub side: editor.pin_snap.Side
+}
+
+@derive(Copy, Eq, Show)
+pub struct SnapRules {
+    pub tolerance: i32 = 12
+    pub min_shared: i32 = 16
+    pub max_overlap: f32 = 0.5
+}
+
+/// High-precision f64 rectangle preserving subpixel edges across repeated wheel zooms.
+@derive(Copy, Eq, Show)
+pub struct PreciseRect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+pub fn PreciseRect.new(x: f64, y: f64, w: f64, h: f64) -> editor.pin_snap.PreciseRect {
+    editor.pin_snap.PreciseRect { x, y, w, h }
+}
+
+pub fn PreciseRect.from_irect(r: core.geom.IRect) -> editor.pin_snap.PreciseRect {
+    editor.pin_snap.PreciseRect {
+        x: r.x.to_f64(),
+        y: r.y.to_f64(),
+        w: r.w.to_f64(),
+        h: r.h.to_f64(),
+    }
+}
+
+pub fn PreciseRect.from_rect(r: core.geom.Rect) -> editor.pin_snap.PreciseRect {
+    editor.pin_snap.PreciseRect {
+        x: r.x.to_f64(),
+        y: r.y.to_f64(),
+        w: r.w.to_f64(),
+        h: r.h.to_f64(),
+    }
+}
+
+pub fn PreciseRect.to_rect(r: editor.pin_snap.PreciseRect) -> core.geom.Rect {
+    core.geom.Rect {
+        x: r.x.to_f32(),
+        y: r.y.to_f32(),
+        w: r.w.to_f32(),
+        h: r.h.to_f32(),
+    }
+}
+
+pub fn PreciseRect.right(r: editor.pin_snap.PreciseRect) -> f64 { r.x + r.w }
+pub fn PreciseRect.bottom(r: editor.pin_snap.PreciseRect) -> f64 { r.y + r.h }
+
+pub fn PreciseRect.normalized(x0: f64, y0: f64, x1: f64, y1: f64) -> editor.pin_snap.PreciseRect {
+    let x = std.f64.min(x0, x1)
+    let y = std.f64.min(y0, y1)
+    editor.pin_snap.PreciseRect {
+        x,
+        y,
+        w: std.f64.abs(x1 - x0),
+        h: std.f64.abs(y1 - y0),
+    }
+}
+
+// --- IRect integer geometry helpers (half-open [x, x+w) x [y, y+h)) ---
+
+pub fn irect_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> core.geom.IRect {
+    core.geom.IRect { x: left, y: top, w: right - left, h: bottom - top }
+}
+
+pub fn irect_right(r: core.geom.IRect) -> i32 { r.x + r.w }
+pub fn irect_bottom(r: core.geom.IRect) -> i32 { r.y + r.h }
+
+pub fn irect_area(r: core.geom.IRect) -> i64 {
+    let w: i64 = if r.w > 0 { r.w.to_i64() } else { 0i64 }
+    let h: i64 = if r.h > 0 { r.h.to_i64() } else { 0i64 }
+    w * h
+}
+
+pub fn irect_overlap_area(a: core.geom.IRect, b: core.geom.IRect) -> i64 {
+    let ar = a.x + a.w
+    let ab = a.y + a.h
+    let br = b.x + b.w
+    let bb = b.y + b.h
+    let w = (if ar < br { ar } else { br }) - (if a.x > b.x { a.x } else { b.x })
+    let h = (if ab < bb { ab } else { bb }) - (if a.y > b.y { a.y } else { b.y })
+    if w > 0 && h > 0 { w.to_i64() * h.to_i64() } else { 0i64 }
+}
+
+pub fn irect_translated(r: core.geom.IRect, dx: i32, dy: i32) -> core.geom.IRect {
+    core.geom.IRect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+}
+
+pub fn irect_union(a: core.geom.IRect, b: core.geom.IRect) -> core.geom.IRect {
+    let l = if a.x < b.x { a.x } else { b.x }
+    let t = if a.y < b.y { a.y } else { b.y }
+    let ar = a.x + a.w
+    let br = b.x + b.w
+    let r = if ar > br { ar } else { br }
+    let ab = a.y + a.h
+    let bb = b.y + b.h
+    let bot = if ab > bb { ab } else { bb }
+    irect_ltrb(l, t, r, bot)
+}
+
+// --- Snap search, hysteresis & seam-block detection ---
+
+pub fn snap_rules(tolerance: i32) -> editor.pin_snap.SnapRules {
+    editor.pin_snap.SnapRules {
+        tolerance,
+        min_shared: MIN_SHARED_EDGE,
+        max_overlap: MAX_OVERLAP,
+    }
+}
+
+/// Finds the best exposed-edge snap target for `moving` among `tiles`.
+/// Rejects stacking (overlap > max_overlap), corner-only touch (< min_shared),
+/// and internal group seams (candidate overlaps any tile in the target's group).
+pub fn find_snap(
+    moving: core.geom.IRect,
+    tiles: [editor.pin_snap.Tile],
+    rules: editor.pin_snap.SnapRules,
+) -> Option<editor.pin_snap.Snap> {
+    let area = irect_area(moving)
+    if area == 0i64 {
+        return .None
+    }
+    let area_f = area.to_f32()
+    for t in tiles {
+        if irect_overlap_area(moving, t.rect).to_f32() / area_f > rules.max_overlap {
+            return .None
+        }
+    }
+
+    let sides: [editor.pin_snap.Side; 4] = [.Left, .Right, .Top, .Bottom]
+    let best: Option<editor.pin_snap.Snap> = .None
+    let best_score: i32 = std.i32.MAX
+
+    for i in 0u64..tiles.len() {
+        let t = tiles[i]
+        let r = t.rect
+        let r_left = r.x
+        let r_top = r.y
+        let r_right = r.x + r.w
+        let r_bottom = r.y + r.h
+        let m_left = moving.x
+        let m_top = moving.y
+        let m_right = moving.x + moving.w
+        let m_bottom = moving.y + moving.h
+
+        for si in 0u64..4u64 {
+            let side = sides[si]
+            let (dx, dy) = match side {
+                .Right => (r_right - m_left, 0i32)
+                .Left => (r_left - m_right, 0i32)
+                .Bottom => (0i32, r_bottom - m_top)
+                .Top => (0i32, r_top - m_bottom)
+            }
+            let gap = std.i32.abs(dx) + std.i32.abs(dy)
+            if gap > rules.tolerance {
+                continue
+            }
+            let cand0 = irect_translated(moving, dx, dy)
+            let c_left = cand0.x
+            let c_top = cand0.y
+            let c_right = cand0.x + cand0.w
+            let c_bottom = cand0.y + cand0.h
+
+            // Secondary perpendicular edge alignment within tolerance.
+            let (ax, ay) = match side {
+                .Left | .Right => {
+                    if std.i32.abs(c_top - r_top) <= rules.tolerance {
+                        (0i32, r_top - c_top)
+                    } else if std.i32.abs(c_bottom - r_bottom) <= rules.tolerance {
+                        (0i32, r_bottom - c_bottom)
+                    } else {
+                        (0i32, 0i32)
+                    }
+                }
+                .Top | .Bottom => {
+                    if std.i32.abs(c_left - r_left) <= rules.tolerance {
+                        (r_left - c_left, 0i32)
+                    } else if std.i32.abs(c_right - r_right) <= rules.tolerance {
+                        (r_right - c_right, 0i32)
+                    } else {
+                        (0i32, 0i32)
+                    }
+                }
+            }
+            let cand = irect_translated(cand0, ax, ay)
+            let cl = cand.x
+            let ct = cand.y
+            let cr = cand.x + cand.w
+            let cb = cand.y + cand.h
+
+            let shared = match side {
+                .Left | .Right => (if cb < r_bottom { cb } else { r_bottom }) - (if ct > r_top { ct } else { r_top })
+                .Top | .Bottom => (if cr < r_right { cr } else { r_right }) - (if cl > r_left { cl } else { r_left })
+            }
+            if shared < rules.min_shared {
+                continue
+            }
+
+            // Seam-block detection: candidate must not overlap any tile of `t.group`.
+            let blocked = for o in tiles {
+                if o.group == t.group && irect_overlap_area(cand, o.rect) > 0i64 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if blocked {
+                continue
+            }
+
+            let score = gap + std.i32.abs(ax) + std.i32.abs(ay)
+            if best.is_none() || score < best_score {
+                best_score = score
+                best = .Some(editor.pin_snap.Snap {
+                    rect: cand,
+                    target: i,
+                    target_id: t.id,
+                    side,
+                })
+            }
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapMode {
+    /// Not currently snapped: engage within `SNAP_ATTACH_PX` (12px).
+    Attach
+    /// Already holding a pending snap: stay snapped up to `SNAP_DETACH_PX` (20px).
+    KeepPending
+    /// Alt held while dragging: bypass snapping completely.
+    AltBypass
+}
+
+/// Hysteresis + Alt bypass snap wrapper matching `crates/zshot/src/pin.rs::on_mouse_move`.
+pub fn find_snap_with_hysteresis(
+    moving: core.geom.IRect,
+    tiles: [editor.pin_snap.Tile],
+    mode: editor.pin_snap.SnapMode,
+) -> Option<editor.pin_snap.Snap> {
+    match mode {
+        .AltBypass => .None
+        .Attach => find_snap(moving, tiles, snap_rules(SNAP_ATTACH_PX))
+        .KeepPending => find_snap(moving, tiles, snap_rules(SNAP_DETACH_PX))
+    }
+}
+
+/// True when `a` and `b` share an edge of at least `min_shared` px and do not overlap.
+pub fn are_adjacent(a: core.geom.IRect, b: core.geom.IRect, min_shared: i32) -> bool {
+    if irect_overlap_area(a, b) > 0i64 {
+        return false
+    }
+    let ar = a.x + a.w
+    let ab = a.y + a.h
+    let br = b.x + b.w
+    let bb = b.y + b.h
+    let shared_v = (if ab < bb { ab } else { bb }) - (if a.y > b.y { a.y } else { b.y })
+    let shared_h = (if ar < br { ar } else { br }) - (if a.x > b.x { a.x } else { b.x })
+    let touch_x = ar == b.x || br == a.x
+    let touch_y = ab == b.y || bb == a.y
+    (touch_x && shared_v >= min_shared) || (touch_y && shared_h >= min_shared)
+}
+
+// --- Wheel zoom, subpixel layout_rect & group management ---
+
+pub fn clamp_zoom(zoom: f32) -> f32 {
+    if zoom < MIN_ZOOM { MIN_ZOOM } else if zoom > MAX_ZOOM { MAX_ZOOM } else { zoom }
+}
+
+/// Zoom clamp enforcing a 24px minimum on the pin's smaller side (`pin.rs::zoom_group`).
+pub fn clamp_zoom_for_size(zoom: f32, pixel_w: u32, pixel_h: u32) -> f32 {
+    let min_side = if pixel_w < pixel_h { pixel_w } else { pixel_h }
+    let min_dim = if min_side < 1u32 { 1.0 } else { min_side.to_f32() }
+    let floor = std.f32.max(MIN_ZOOM, MIN_PIN_SIDE_PX / min_dim)
+    if zoom < floor { floor } else if zoom > MAX_ZOOM { MAX_ZOOM } else { zoom }
+}
+
+pub fn wheel_zoom_factor(delta_y: f32) -> f32 {
+    if delta_y > 0.0 {
+        ZOOM_STEP
+    } else if delta_y < 0.0 {
+        1.0 / ZOOM_STEP
+    } else {
+        1.0
+    }
+}
+
+/// Scales each edge coordinate about `(anchor_x, anchor_y)` independently so
+/// shared edges stay gap-free.
+pub fn scale_edges(rect: core.geom.IRect, anchor_x: i32, anchor_y: i32, factor: f32) -> core.geom.IRect {
+    let left = anchor_x + std.f32.round((rect.x - anchor_x).to_f32() * factor).to_i32()
+    let top = anchor_y + std.f32.round((rect.y - anchor_y).to_f32() * factor).to_i32()
+    let r0 = anchor_x + std.f32.round((rect.x + rect.w - anchor_x).to_f32() * factor).to_i32()
+    let b0 = anchor_y + std.f32.round((rect.y + rect.h - anchor_y).to_f32() * factor).to_i32()
+    let right = if r0 < left + 1 { left + 1 } else { r0 }
+    let bottom = if b0 < top + 1 { top + 1 } else { b0 }
+    irect_ltrb(left, top, right, bottom)
+}
+
+/// Keep fractional edges between zoom steps; round only at the HWND boundary.
+pub fn zoom_rect(rect: editor.pin_snap.PreciseRect, anchor_x: i32, anchor_y: i32, factor: f64) -> editor.pin_snap.PreciseRect {
+    let ax = anchor_x.to_f64()
+    let ay = anchor_y.to_f64()
+    editor.pin_snap.PreciseRect {
+        x: ax + (rect.x - ax) * factor,
+        y: ay + (rect.y - ay) * factor,
+        w: rect.w * factor,
+        h: rect.h * factor,
+    }
+}
+
+pub fn rounded_rect(rect: editor.pin_snap.PreciseRect) -> core.geom.IRect {
+    let left = std.f64.round(rect.x).to_i32()
+    let top = std.f64.round(rect.y).to_i32()
+    let r0 = std.f64.round(rect.x + rect.w).to_i32()
+    let b0 = std.f64.round(rect.y + rect.h).to_i32()
+    let right = if r0 < left + 1 { left + 1 } else { r0 }
+    let bottom = if b0 < top + 1 { top + 1 } else { b0 }
+    irect_ltrb(left, top, right, bottom)
+}
+
+/// Pure-Blood layout state of one pin window (for zoom, drag residual preservation,
+/// stitch attach, Ctrl+D detach, and chrome placement).
+@derive(Eq, Show)
+pub struct PinLayoutState {
+    pub id: u64 = 0
+    pub group: u64 = 0
+    pub pixel_w: u32 = 1
+    pub pixel_h: u32 = 1
+    pub zoom: f32 = 1.0
+    pub client_rect: core.geom.IRect = core.geom.IRect {}
+    pub layout_rect: Option<editor.pin_snap.PreciseRect> = .None
+}
+
+/// Preserves subpixel residuals across integer HWND drags (`pin.rs::PinView::precise_rect`).
+pub fn PinLayoutState.precise_rect(p: editor.pin_snap.PinLayoutState) -> editor.pin_snap.PreciseRect {
+    let base = match p.layout_rect {
+        .Some(r) => r
+        .None => editor.pin_snap.PreciseRect.from_irect(p.client_rect)
+    }
+    let rounded = rounded_rect(base)
+    editor.pin_snap.PreciseRect {
+        x: base.x + (p.client_rect.x - rounded.x).to_f64(),
+        y: base.y + (p.client_rect.y - rounded.y).to_f64(),
+        w: base.w,
+        h: base.h,
+    }
+}
+
+/// Cursor-anchored wheel zoom over an entire pin group (`pin.rs::zoom_group`).
+pub fn zoom_pin_group(
+    mut pins: [editor.pin_snap.PinLayoutState],
+    active_idx: u64,
+    anchor_x: i32,
+    anchor_y: i32,
+    factor: f32,
+) -> bool {
+    if active_idx >= pins.len() {
+        return false
+    }
+    let active_zoom = pins[active_idx].zoom
+    let active_w = pins[active_idx].pixel_w
+    let active_h = pins[active_idx].pixel_h
+    let group_id = pins[active_idx].group
+    let new_zoom = clamp_zoom_for_size(active_zoom * factor, active_w, active_h)
+    if new_zoom == active_zoom {
+        return false
+    }
+    let applied_factor = new_zoom / active_zoom
+    for p in mut pins {
+        if p.group != group_id {
+            continue
+        }
+        let next_z = p.zoom * applied_factor
+        let pre = p.precise_rect()
+        let zoomed = zoom_rect(pre, anchor_x, anchor_y, next_z.to_f64() / p.zoom.to_f64())
+        p.zoom = next_z
+        p.layout_rect = .Some(zoomed)
+        p.client_rect = rounded_rect(zoomed)
+    }
+    true
+}
+
+/// Aligns a moving pin's subpixel `PreciseRect` flush against the target tile on stitch confirm.
+pub fn snap_precise_on_confirm(
+    moving_precise: editor.pin_snap.PreciseRect,
+    moving_client: core.geom.IRect,
+    target_precise: editor.pin_snap.PreciseRect,
+    target_client: core.geom.IRect,
+    side: editor.pin_snap.Side,
+) -> editor.pin_snap.PreciseRect {
+    let rect = moving_precise
+    match side {
+        .Right => rect.x = target_precise.right()
+        .Left => rect.x = target_precise.x - rect.w
+        .Bottom => rect.y = target_precise.bottom()
+        .Top => rect.y = target_precise.y - rect.h
+    }
+    match side {
+        .Left | .Right => {
+            if moving_client.y == target_client.y {
+                rect.y = target_precise.y
+            } else if irect_bottom(moving_client) == irect_bottom(target_client) {
+                rect.y = target_precise.bottom() - rect.h
+            }
+        }
+        .Top | .Bottom => {
+            if moving_client.x == target_client.x {
+                rect.x = target_precise.x
+            } else if irect_right(moving_client) == irect_right(target_client) {
+                rect.x = target_precise.right() - rect.w
+            }
+        }
+    }
+    rect
+}
+
+/// Merges `a_id`'s group into `b_id`'s group (stitch attach).
+pub fn link_groups(mut pins: [editor.pin_snap.PinLayoutState], a_id: u64, b_id: u64) -> bool {
+    let ga: Option<u64> = .None
+    let gb: Option<u64> = .None
+    for p in pins {
+        if p.id == a_id { ga = .Some(p.group) }
+        if p.id == b_id { gb = .Some(p.group) }
+    }
+    let .Some(old_g) = ga else { return false }
+    let .Some(new_g) = gb else { return false }
+    for p in mut pins {
+        if p.group == old_g {
+            p.group = new_g
+        }
+    }
+    true
+}
+
+/// Moves `id` into `fresh_group_id` (`Ctrl+D` detach).
+pub fn detach_from_group(
+    mut pins: [editor.pin_snap.PinLayoutState],
+    id: u64,
+    fresh_group_id: u64,
+) -> bool {
+    for p in mut pins {
+        if p.id == id {
+            p.group = fresh_group_id
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the tile ID in `group` that holds the single group `✕` close button
+/// (the tile whose top-right corner is nearest the group's top-right corner).
+pub fn close_button_holder(pins: [editor.pin_snap.PinLayoutState], group: u64) -> Option<u64> {
+    let has_any = false
+    let bbox = core.geom.IRect {}
+    for p in pins {
+        if p.group != group {
+            continue
+        }
+        if !has_any {
+            bbox = p.client_rect
+            has_any = true
+        } else {
+            bbox = irect_union(bbox, p.client_rect)
+        }
+    }
+    if !has_any {
+        return .None
+    }
+    let bbox_r = irect_right(bbox)
+    let best_id: u64 = 0
+    let best_gap: i64 = std.i64.MAX
+    let found = false
+    for p in pins {
+        if p.group != group {
+            continue
+        }
+        let gap = (bbox_r - irect_right(p.client_rect)).to_i64() + (p.client_rect.y - bbox.y).to_i64()
+        if !found || gap < best_gap || (gap == best_gap && p.id < best_id) {
+            best_gap = gap
+            best_id = p.id
+            found = true
+        }
+    }
+    if found { .Some(best_id) } else { .None }
+}
+
+/// Logical client-coordinate origin of the seam `✓` confirm button (`pin.rs::stitch_button_origin`).
+pub fn stitch_button_origin(
+    me: core.geom.IRect,
+    other: core.geom.IRect,
+    side: editor.pin_snap.Side,
+    scale: f32,
+) -> core.geom.Point {
+    let s = if scale < 0.01 { 0.01 } else { scale }
+    let w = me.w.to_f32() / s
+    let h = me.h.to_f32() / s
+    let top_max = if me.y > other.y { me.y } else { other.y }
+    let bot_min = if irect_bottom(me) < irect_bottom(other) { irect_bottom(me) } else { irect_bottom(other) }
+    let left_max = if me.x > other.x { me.x } else { other.x }
+    let right_min = if irect_right(me) < irect_right(other) { irect_right(me) } else { irect_right(other) }
+    let mid_y = (top_max + bot_min).to_f32() / 2.0
+    let mid_x = (left_max + right_min).to_f32() / 2.0
+    let max_y = std.f32.max(h - 28.0, 6.0)
+    let max_x = std.f32.max(w - 28.0, 6.0)
+    let raw_y = (mid_y - me.y.to_f32()) / s - 11.0
+    let raw_x = (mid_x - me.x.to_f32()) / s - 11.0
+    let along_y = if raw_y < 6.0 { 6.0 } else if raw_y > max_y { max_y } else { raw_y }
+    let along_x = if raw_x < 6.0 { 6.0 } else if raw_x > max_x { max_x } else { raw_x }
+    match side {
+        .Right => core.geom.Point { x: 6.0, y: along_y }
+        .Left => core.geom.Point { x: w - 28.0, y: along_y }
+        .Bottom => core.geom.Point { x: along_x, y: 6.0 }
+        .Top => core.geom.Point { x: along_x, y: h - 28.0 }
+    }
+}
+
+// --- Group layout, uniform native / mixed resampled compose, crop, flatten ---
+
+pub struct TileImage {
+    pub id: u64 = 0
+    pub rect: editor.pin_snap.PreciseRect = editor.pin_snap.PreciseRect {}
+    pub pixels: Vec<u8> = []
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub zoom: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    pub k: f32
+    pub anchor_x: f64
+    pub anchor_y: f64
+    pub canvas: core.geom.IRect
+}
+
+pub struct ComposedImage {
+    pub pixels: Vec<u8>
+    pub width: u32
+    pub height: u32
+}
+
+pub struct FlattenedTile {
+    pub id: u64
+    pub pixels: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub zoom: f32
+}
+
+/// Computes the canvas layout for a group of tiles:
+/// - Uniform zoom -> `k = 1 / z0` (native pixel resolution, zero resampling).
+/// - Mixed zooms -> `k = 1.0` (screen pixel resolution).
+pub fn layout(rects: [editor.pin_snap.PreciseRect], zooms: [f32]) -> Option<editor.pin_snap.Layout> {
+    let n = rects.len()
+    if n == 0u64 || zooms.len() != n {
+        return .None
+    }
+    let z0 = zooms[0u64]
+    let uniform = z0 > 0.0
+    if uniform {
+        for i in 1u64..n {
+            if std.f32.abs(zooms[i] - z0) >= 1e-3 || zooms[i] <= 0.0 {
+                uniform = false
+                break
+            }
+        }
+    }
+    let k: f32 = if uniform { 1.0 / z0 } else { 1.0 }
+    let min_x = rects[0u64].x
+    let min_y = rects[0u64].y
+    let max_x = rects[0u64].right()
+    let max_y = rects[0u64].bottom()
+    for i in 1u64..n {
+        let r = rects[i]
+        if r.x < min_x { min_x = r.x }
+        if r.y < min_y { min_y = r.y }
+        if r.right() > max_x { max_x = r.right() }
+        if r.bottom() > max_y { max_y = r.bottom() }
+    }
+    let kf = k.to_f64()
+    let cw = std.f64.max(std.f64.round((max_x - min_x) * kf), 1.0).to_i32()
+    let ch = std.f64.max(std.f64.round((max_y - min_y) * kf), 1.0).to_i32()
+    .Some(editor.pin_snap.Layout {
+        k,
+        anchor_x: min_x,
+        anchor_y: min_y,
+        canvas: core.geom.IRect { x: 0, y: 0, w: cw, h: ch },
+    })
+}
+
+/// A tile's destination rect on the canvas, in canvas pixels.
+pub fn tile_dest(rect: editor.pin_snap.PreciseRect, lay: editor.pin_snap.Layout) -> core.geom.IRect {
+    let kf = lay.k.to_f64()
+    rounded_rect(editor.pin_snap.PreciseRect {
+        x: (rect.x - lay.anchor_x) * kf,
+        y: (rect.y - lay.anchor_y) * kf,
+        w: rect.w * kf,
+        h: rect.h * kf,
+    })
+}
+
+/// Fast separable triangle-filter BGRA8 resampler matching `imageops::FilterType::Triangle`.
+@overflow(wrap)
+pub fn resample_bgra_triangle(src: [u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if sw == 0u32 || sh == 0u32 || dw == 0u32 || dh == 0u32 {
+        return []
+    }
+    let sw64 = sw.to_u64()
+    let sh64 = sh.to_u64()
+    let dw64 = dw.to_u64()
+    let dh64 = dh.to_u64()
+
+    // Horizontal pass: sw x sh -> dw x sh
+    let mid: Vec<u8> = Vec.filled(dw64 * sh64 * 4u64, 0u8)
+    let rx = sw.to_f64() / dw.to_f64()
+    let sx_scale = std.f64.max(rx, 1.0)
+    let sw_i = sw.to_i32()
+    for dx in 0u64..dw64 {
+        let center = (dx.to_f64() + 0.5) * rx
+        let s0_raw = std.f64.floor(center - sx_scale).to_i32()
+        let s1_raw = std.f64.ceil(center + sx_scale).to_i32()
+        let s0 = if s0_raw < 0 { 0 } else { s0_raw }
+        let s1 = if s1_raw >= sw_i { sw_i - 1 } else { s1_raw }
+
+        for y in 0u64..sh64 {
+            let s_row = y * sw64 * 4u64
+            let d_idx = (y * dw64 + dx) * 4u64
+            let acc_b = 0.0
+            let acc_g = 0.0
+            let acc_r = 0.0
+            let acc_a = 0.0
+            let w_sum = 0.0
+            for sx in s0..=s1 {
+                let dist = std.f64.abs((sx.to_f64() + 0.5) - center) / sx_scale
+                let w = 1.0 - dist
+                if w <= 0.0 {
+                    continue
+                }
+                let si = s_row + sx.to_u64() * 4u64
+                acc_b += src[si].to_f64() * w
+                acc_g += src[si + 1u64].to_f64() * w
+                acc_r += src[si + 2u64].to_f64() * w
+                acc_a += src[si + 3u64].to_f64() * w
+                w_sum += w
+            }
+            if w_sum > 0.0 {
+                let inv = 1.0 / w_sum
+                mid[d_idx] = std.f64.round(acc_b * inv).to_u8()
+                mid[d_idx + 1u64] = std.f64.round(acc_g * inv).to_u8()
+                mid[d_idx + 2u64] = std.f64.round(acc_r * inv).to_u8()
+                mid[d_idx + 3u64] = std.f64.round(acc_a * inv).to_u8()
+            }
+        }
+    }
+
+    // Vertical pass: dw x sh -> dw x dh
+    let out: Vec<u8> = Vec.filled(dw64 * dh64 * 4u64, 0u8)
+    let ry = sh.to_f64() / dh.to_f64()
+    let sy_scale = std.f64.max(ry, 1.0)
+    let sh_i = sh.to_i32()
+    for dy in 0u64..dh64 {
+        let center = (dy.to_f64() + 0.5) * ry
+        let s0_raw = std.f64.floor(center - sy_scale).to_i32()
+        let s1_raw = std.f64.ceil(center + sy_scale).to_i32()
+        let s0 = if s0_raw < 0 { 0 } else { s0_raw }
+        let s1 = if s1_raw >= sh_i { sh_i - 1 } else { s1_raw }
+
+        let d_row = dy * dw64 * 4u64
+        for x in 0u64..dw64 {
+            let acc_b = 0.0
+            let acc_g = 0.0
+            let acc_r = 0.0
+            let acc_a = 0.0
+            let w_sum = 0.0
+            for sy in s0..=s1 {
+                let dist = std.f64.abs((sy.to_f64() + 0.5) - center) / sy_scale
+                let w = 1.0 - dist
+                if w <= 0.0 {
+                    continue
+                }
+                let si = (sy.to_u64() * dw64 + x) * 4u64
+                acc_b += mid[si].to_f64() * w
+                acc_g += mid[si + 1u64].to_f64() * w
+                acc_r += mid[si + 2u64].to_f64() * w
+                acc_a += mid[si + 3u64].to_f64() * w
+                w_sum += w
+            }
+            if w_sum > 0.0 {
+                let inv = 1.0 / w_sum
+                let di = d_row + x * 4u64
+                out[di] = std.f64.round(acc_b * inv).to_u8()
+                out[di + 1u64] = std.f64.round(acc_g * inv).to_u8()
+                out[di + 2u64] = std.f64.round(acc_r * inv).to_u8()
+                out[di + 3u64] = std.f64.round(acc_a * inv).to_u8()
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn blit_bgra(
+    mut dst: [u8],
+    cw: u32,
+    ch: u32,
+    src: [u8],
+    sw: u32,
+    sh: u32,
+    x: i32,
+    y: i32,
+) {
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let x1_raw = x + sw.to_i32()
+    let y1_raw = y + sh.to_i32()
+    let x1 = if x1_raw > cw.to_i32() { cw.to_i32() } else { x1_raw }
+    let y1 = if y1_raw > ch.to_i32() { ch.to_i32() } else { y1_raw }
+    if x1 <= x0 || y1 <= y0 {
+        return
+    }
+    let span = (x1 - x0).to_u64() * 4u64
+    let cw64 = cw.to_u64()
+    let sw64 = sw.to_u64()
+    for yy in y0..y1 {
+        let sy = (yy - y).to_u64()
+        let sx = (x0 - x).to_u64()
+        let s_off = (sy * sw64 + sx) * 4u64
+        let d_off = (yy.to_u64() * cw64 + x0.to_u64()) * 4u64
+        for k in 0u64..span {
+            dst[d_off + k] = src[s_off + k]
+        }
+    }
+}
+
+/// Composites `tiles` at their screen layout into one tight BGRA image (capped at
+/// `MAX_CANVAS_SIDE` = 16384px). Empty corners stay transparent (`[0, 0, 0, 0]`) for PNG.
+pub fn compose(tiles: [editor.pin_snap.TileImage]) -> Option<editor.pin_snap.ComposedImage> {
+    let n = tiles.len()
+    if n == 0u64 {
+        return .None
+    }
+    let rects: Vec<editor.pin_snap.PreciseRect> = Vec.with_capacity(n)
+    let zooms: Vec<f32> = Vec.with_capacity(n)
+    for t in tiles {
+        rects.push(t.rect)
+        zooms.push(t.zoom)
+    }
+    let .Some(lay) = layout(rects.view_of(), zooms.view_of()) else {
+        return .None
+    }
+    let cw_i = lay.canvas.w
+    let ch_i = lay.canvas.h
+    if cw_i <= 0 || ch_i <= 0 || cw_i > MAX_CANVAS_SIDE || ch_i > MAX_CANVAS_SIDE {
+        return .None
+    }
+    let cw = cw_i.to_u32()
+    let ch = ch_i.to_u32()
+    let out: Vec<u8> = Vec.filled(cw.to_u64() * ch.to_u64() * 4u64, 0u8)
+
+    for t in tiles {
+        let need = t.width.to_u64() * t.height.to_u64() * 4u64
+        if t.width == 0u32 || t.height == 0u32 || t.pixels.len() < need {
+            continue
+        }
+        let dest = tile_dest(t.rect, lay)
+        let dw = (if dest.w < 1 { 1 } else { dest.w }).to_u32()
+        let dh = (if dest.h < 1 { 1 } else { dest.h }).to_u32()
+        if dw == t.width && dh == t.height {
+            blit_bgra(mut out.slice_mut(0u64, out.len()), cw, ch, t.pixels.view_of(), dw, dh, dest.x, dest.y)
+        } else {
+            let resized = resample_bgra_triangle(t.pixels.view_of(), t.width, t.height, dw, dh)
+            blit_bgra(mut out.slice_mut(0u64, out.len()), cw, ch, resized.view_of(), dw, dh, dest.x, dest.y)
+        }
+    }
+    .Some(editor.pin_snap.ComposedImage { pixels: out, width: cw, height: ch })
+}
+
+/// Cuts `rect` out of a tight BGRA canvas. `.None` if out of bounds or empty.
+@overflow(wrap)
+pub fn crop(canvas: [u8], cw: u32, ch: u32, rect: core.geom.IRect) -> Option<Vec<u8>> {
+    if rect.x < 0 || rect.y < 0 || rect.w <= 0 || rect.h <= 0 {
+        return .None
+    }
+    if rect.x + rect.w > cw.to_i32() || rect.y + rect.h > ch.to_i32() {
+        return .None
+    }
+    let row_bytes = rect.w.to_u64() * 4u64
+    let out: Vec<u8> = Vec.filled(row_bytes * rect.h.to_u64(), 0u8)
+    let cw64 = cw.to_u64()
+    for y in 0u64..rect.h.to_u64() {
+        let src_off = ((rect.y.to_u64() + y) * cw64 + rect.x.to_u64()) * 4u64
+        let dst_off = y * row_bytes
+        for k in 0u64..row_bytes {
+            out[dst_off + k] = canvas[src_off + k]
+        }
+    }
+    .Some(out)
+}
+
+/// Replaces fully transparent (`alpha == 0`) pixels with `(b, g, r, a)`.
+/// Clipboard CF_DIB uses white `(255, 255, 255, 255)` while PNG keeps transparent gaps.
+@overflow(wrap)
+pub fn flatten_gaps(mut pixels: [u8], fill_b: u8, fill_g: u8, fill_r: u8, fill_a: u8) {
+    let n = pixels.len() / 4u64
+    for i in 0u64..n {
+        let off = i * 4u64
+        if pixels[off + 3u64] == 0u8 {
+            pixels[off] = fill_b
+            pixels[off + 1u64] = fill_g
+            pixels[off + 2u64] = fill_r
+            pixels[off + 3u64] = fill_a
+        }
+    }
+}
+
+/// Rasterizes edit-space `elements` across a stitched pin group's composed canvas
+/// and slices each tile's updated native pixels back out (`pin_edit.rs::flatten`).
+pub fn flatten_annotations(
+    elements: [editor.document.Element],
+    tiles: [editor.pin_snap.TileImage],
+) -> Vec<editor.pin_snap.FlattenedTile> {
+    let empty_bmps: Vec<editor.raster.TextBitmap> = []
+    flatten_annotations_with_bitmaps(elements, tiles, empty_bmps.view_of())
+}
+
+pub fn flatten_annotations_with_bitmaps(
+    elements: [editor.document.Element],
+    tiles: [editor.pin_snap.TileImage],
+    text_bitmaps: [editor.raster.TextBitmap],
+) -> Vec<editor.pin_snap.FlattenedTile> {
+    let n = tiles.len()
+    if n == 0u64 {
+        return []
+    }
+    let rects: Vec<editor.pin_snap.PreciseRect> = Vec.with_capacity(n)
+    let zooms: Vec<f32> = Vec.with_capacity(n)
+    for t in tiles {
+        rects.push(t.rect)
+        zooms.push(t.zoom)
+    }
+    let .Some(lay) = layout(rects.view_of(), zooms.view_of()) else {
+        return []
+    }
+    let .Some(composed) = compose(tiles) else {
+        return []
+    }
+    let canvas = composed.pixels
+    let cw = composed.width
+    let ch = composed.height
+
+    let scaled: Vec<editor.document.Element> = Vec.with_capacity(elements.len())
+    let kf = lay.k.to_f64()
+    for el in elements {
+        scaled.push(el.scaled(kf))
+    }
+    editor.raster.apply_annotations_with_bitmaps(
+        mut canvas.slice_mut(0u64, canvas.len()),
+        cw,
+        ch,
+        cw * 4u32,
+        0.0,
+        0.0,
+        scaled.view_of(),
+        text_bitmaps,
+    )
+
+    let out: Vec<editor.pin_snap.FlattenedTile> = Vec.with_capacity(n)
+    let tile_zoom = 1.0 / lay.k
+    for t in tiles {
+        let dest = tile_dest(t.rect, lay)
+        if crop(canvas.view_of(), cw, ch, dest) is .Some(px) {
+            out.push(editor.pin_snap.FlattenedTile {
+                id: t.id,
+                pixels: px,
+                width: dest.w.to_u32(),
+                height: dest.h.to_u32(),
+                zoom: tile_zoom,
+            })
+        }
+    }
+    out
+}
+
+pub fn flatten_annotations_with_text(
+    elements: [editor.document.Element],
+    tiles: [editor.pin_snap.TileImage],
+    raster_text: (str, f32, u32) -> Option<editor.raster.TextBitmap>,
+) -> Vec<editor.pin_snap.FlattenedTile> {
+    let n = tiles.len()
+    if n == 0u64 {
+        return []
+    }
+    let rects: Vec<editor.pin_snap.PreciseRect> = Vec.with_capacity(n)
+    let zooms: Vec<f32> = Vec.with_capacity(n)
+    for t in tiles {
+        rects.push(t.rect)
+        zooms.push(t.zoom)
+    }
+    let .Some(lay) = layout(rects.view_of(), zooms.view_of()) else {
+        return []
+    }
+    let .Some(composed) = compose(tiles) else {
+        return []
+    }
+    let canvas = composed.pixels
+    let cw = composed.width
+    let ch = composed.height
+
+    let scaled: Vec<editor.document.Element> = Vec.with_capacity(elements.len())
+    let kf = lay.k.to_f64()
+    for el in elements {
+        scaled.push(el.scaled(kf))
+    }
+    editor.raster.apply_annotations_with_text(
+        mut canvas.slice_mut(0u64, canvas.len()),
+        cw,
+        ch,
+        cw * 4u32,
+        0.0,
+        0.0,
+        scaled.view_of(),
+        raster_text,
+    )
+
+    let out: Vec<editor.pin_snap.FlattenedTile> = Vec.with_capacity(n)
+    let tile_zoom = 1.0 / lay.k
+    for t in tiles {
+        let dest = tile_dest(t.rect, lay)
+        if crop(canvas.view_of(), cw, ch, dest) is .Some(px) {
+            out.push(editor.pin_snap.FlattenedTile {
+                id: t.id,
+                pixels: px,
+                width: dest.w.to_u32(),
+                height: dest.h.to_u32(),
+                zoom: tile_zoom,
+            })
+        }
+    }
+    out
+}
+
+// --- Tests (ported from crates/zshot/src/pin_snap.rs & pin_edit.rs + hysteresis/Alt/zoom/detach) ---
+
+priv fn mk_tile(id: u64, l: i32, t: i32, r: i32, b: i32, group: u64) -> editor.pin_snap.Tile {
+    editor.pin_snap.Tile { id, rect: editor.pin_snap.irect_ltrb(l, t, r, b), group }
+}
+
+priv fn mk_solid_bgra(w: u32, h: u32, b: u8, g: u8, r: u8, a: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.filled(n * 4u64, 0u8)
+    for i in 0u64..n {
+        let off = i * 4u64
+        out[off] = b
+        out[off + 1u64] = g
+        out[off + 2u64] = r
+        out[off + 3u64] = a
+    }
+    out
+}
+
+priv fn count_non_white(px: [u8]) -> u64 {
+    let n = px.len() / 4u64
+    let c: u64 = 0
+    for i in 0u64..n {
+        let off = i * 4u64
+        if px[off] != 255u8 || px[off + 1u64] != 255u8 || px[off + 2u64] != 255u8 {
+            c += 1u64
+        }
+    }
+    c
+}
+
+test "pin zoom clamp" {
+    assert editor.pin_snap.clamp_zoom(0.01) == 0.05
+    assert editor.pin_snap.clamp_zoom(20.0) == 10.0
+    assert editor.pin_snap.clamp_zoom(1.5) == 1.5
+    // Min 24px side enforcement for a 100x48 pin: floor = max(0.05, 24/48) = 0.5
+    assert editor.pin_snap.clamp_zoom_for_size(0.1, 100u32, 48u32) == 0.5
+    assert editor.pin_snap.clamp_zoom_for_size(20.0, 100u32, 48u32) == 10.0
+}
+
+test "snaps to right edge within tolerance" {
+    let tiles: Vec<editor.pin_snap.Tile> = [mk_tile(1u64, 0, 0, 100, 100, 1u64)]
+    let moving = core.geom.IRect { x: 105, y: 3, w: 50, h: 50 }
+    let .Some(snap) = editor.pin_snap.find_snap(moving, tiles.view_of(), editor.pin_snap.snap_rules(12)) else {
+        assert false
+        return
+    }
+    assert snap.side == .Right
+    assert snap.rect == editor.pin_snap.irect_ltrb(100, 0, 150, 50)
+}
+
+test "penetration snaps out and keeps free axis" {
+    let tiles: Vec<editor.pin_snap.Tile> = [mk_tile(1u64, 0, 0, 100, 100, 1u64)]
+    let moving = core.geom.IRect { x: 94, y: 30, w: 50, h: 50 }
+    let .Some(snap) = editor.pin_snap.find_snap(moving, tiles.view_of(), editor.pin_snap.snap_rules(12)) else {
+        assert false
+        return
+    }
+    assert snap.rect == editor.pin_snap.irect_ltrb(100, 30, 150, 80)
+}
+
+test "far away and stacking and corner touch do not snap" {
+    let tiles: Vec<editor.pin_snap.Tile> = [mk_tile(1u64, 0, 0, 100, 100, 1u64)]
+    let rules = editor.pin_snap.snap_rules(12)
+    // Far away
+    assert editor.pin_snap.find_snap(core.geom.IRect { x: 130, y: 0, w: 50, h: 50 }, tiles.view_of(), rules).is_none()
+    // Heavy overlap (40x50 of 50x50 = 80% > 50%) is stacking
+    assert editor.pin_snap.find_snap(core.geom.IRect { x: 60, y: 20, w: 50, h: 50 }, tiles.view_of(), rules).is_none()
+    // Corner touch (only 8px shared edge < 16px)
+    assert editor.pin_snap.find_snap(core.geom.IRect { x: 104, y: 92, w: 50, h: 50 }, tiles.view_of(), rules).is_none()
+}
+
+test "internal edge of group is not snappable and staircase notch is" {
+    // A and B side by side in group 1; dropped over seam from above must snap to top, never internal seam.
+    let tiles: Vec<editor.pin_snap.Tile> = [
+        mk_tile(1u64, 0, 0, 100, 100, 1u64),
+        mk_tile(2u64, 100, 0, 200, 100, 1u64),
+    ]
+    let moving = core.geom.IRect { x: 80, y: -55, w: 40, h: 50 }
+    let .Some(snap) = editor.pin_snap.find_snap(moving, tiles.view_of(), editor.pin_snap.snap_rules(12)) else {
+        assert false
+        return
+    }
+    assert snap.side == .Top
+    assert snap.rect == editor.pin_snap.irect_ltrb(80, -50, 120, 0)
+
+    // Staircase notch
+    let stair: Vec<editor.pin_snap.Tile> = [
+        mk_tile(1u64, 0, 0, 100, 100, 1u64),
+        mk_tile(2u64, 50, 100, 150, 200, 1u64),
+    ]
+    let .Some(s2) = editor.pin_snap.find_snap(
+        core.geom.IRect { x: 103, y: 52, w: 50, h: 40 },
+        stair.view_of(),
+        editor.pin_snap.snap_rules(12),
+    ) else {
+        assert false
+        return
+    }
+    assert s2.rect == editor.pin_snap.irect_ltrb(100, 60, 150, 100)
+}
+
+test "prefers smallest displacement" {
+    let tiles: Vec<editor.pin_snap.Tile> = [
+        mk_tile(1u64, 0, 0, 100, 100, 1u64),
+        mk_tile(2u64, 0, 110, 100, 210, 2u64),
+    ]
+    let moving = core.geom.IRect { x: 0, y: 102, w: 100, h: 6 }
+    let .Some(snap) = editor.pin_snap.find_snap(moving, tiles.view_of(), editor.pin_snap.snap_rules(12)) else {
+        assert false
+        return
+    }
+    assert snap.target == 0u64
+    assert snap.rect.y == 100
+}
+
+test "hysteresis 12px attach 20px detach and alt bypass" {
+    let tiles: Vec<editor.pin_snap.Tile> = [mk_tile(1u64, 0, 0, 100, 100, 1u64)]
+    // 16px gap: outside 12px attach, inside 20px detach
+    let gap16 = core.geom.IRect { x: 116, y: 0, w: 50, h: 50 }
+    assert editor.pin_snap.find_snap_with_hysteresis(gap16, tiles.view_of(), .Attach).is_none()
+    assert editor.pin_snap.find_snap_with_hysteresis(gap16, tiles.view_of(), .KeepPending).is_some()
+    // Alt bypasses even within attach range
+    let gap5 = core.geom.IRect { x: 105, y: 0, w: 50, h: 50 }
+    assert editor.pin_snap.find_snap_with_hysteresis(gap5, tiles.view_of(), .Attach).is_some()
+    assert editor.pin_snap.find_snap_with_hysteresis(gap5, tiles.view_of(), .AltBypass).is_none()
+    // Beyond 20px detaches even in KeepPending mode
+    let gap21 = core.geom.IRect { x: 121, y: 0, w: 50, h: 50 }
+    assert editor.pin_snap.find_snap_with_hysteresis(gap21, tiles.view_of(), .KeepPending).is_none()
+}
+
+test "adjacency requires shared edge and no overlap" {
+    let a = editor.pin_snap.irect_ltrb(0, 0, 100, 100)
+    assert editor.pin_snap.are_adjacent(a, editor.pin_snap.irect_ltrb(100, 20, 150, 60), 16)
+    assert !editor.pin_snap.are_adjacent(a, editor.pin_snap.irect_ltrb(101, 20, 150, 60), 16)
+    assert !editor.pin_snap.are_adjacent(a, editor.pin_snap.irect_ltrb(100, 92, 150, 140), 16)
+    assert !editor.pin_snap.are_adjacent(a, editor.pin_snap.irect_ltrb(90, 0, 150, 60), 16)
+}
+
+test "scale edges keeps shared edges shared" {
+    let a = editor.pin_snap.irect_ltrb(0, 0, 33, 50)
+    let b = editor.pin_snap.irect_ltrb(33, 0, 70, 50)
+    let factors = [1.1f32, 1.0f32 / 1.1f32, 1.331f32, 0.75f32]
+    for fi in 0u64..4u64 {
+        let f = factors[fi]
+        let sa = editor.pin_snap.scale_edges(a, 17, 5, f)
+        let sb = editor.pin_snap.scale_edges(b, 17, 5, f)
+        assert editor.pin_snap.irect_right(sa) == sb.x
+        assert sa.y == sb.y
+    }
+}
+
+test "compose native when zoom uniform" {
+    let red = mk_solid_bgra(2u32, 2u32, 0u8, 0u8, 255u8, 255u8)
+    let blue = mk_solid_bgra(2u32, 2u32, 255u8, 0u8, 0u8, 255u8)
+    let tiles: Vec<editor.pin_snap.TileImage> = [
+        editor.pin_snap.TileImage {
+            id: 1u64,
+            rect: editor.pin_snap.PreciseRect.from_irect(editor.pin_snap.irect_ltrb(10, 10, 14, 14)),
+            pixels: red,
+            width: 2u32,
+            height: 2u32,
+            zoom: 2.0,
+        },
+        editor.pin_snap.TileImage {
+            id: 2u64,
+            rect: editor.pin_snap.PreciseRect.from_irect(editor.pin_snap.irect_ltrb(12, 14, 16, 18)),
+            pixels: blue,
+            width: 2u32,
+            height: 2u32,
+            zoom: 2.0,
+        },
+    ]
+    let .Some(img) = editor.pin_snap.compose(tiles.view_of()) else {
+        assert false
+        return
+    }
+    assert img.width == 3u32
+    assert img.height == 4u32
+    // (0,0) red, (2,0) transparent corner, (2,3) blue, (0,3) transparent corner
+    assert img.pixels[0u64] == 0u8 && img.pixels[2u64] == 255u8 && img.pixels[3u64] == 255u8
+    let p20 = 2u64 * 4u64
+    assert img.pixels[p20 + 3u64] == 0u8
+    let p23 = (3u64 * 3u64 + 2u64) * 4u64
+    assert img.pixels[p23] == 255u8 && img.pixels[p23 + 2u64] == 0u8 && img.pixels[p23 + 3u64] == 255u8
+    let p03 = (3u64 * 3u64) * 4u64
+    assert img.pixels[p03 + 3u64] == 0u8
+}
+
+@overflow(wrap)
+priv fn make_pattern_100x100() -> Vec<u8> {
+    let n: u64 = 100u64 * 100u64
+    let px: Vec<u8> = Vec.filled(n * 4u64, 0u8)
+    for i in 0u64..n {
+        let off = i * 4u64
+        px[off] = (i % 251u64).to_u8()
+        px[off + 1u64] = 7u8
+        px[off + 2u64] = 19u8
+        px[off + 3u64] = 255u8
+    }
+    px
+}
+
+test "repeated zoom preserves native pixels and shared edges" {
+    let pixels = make_pattern_100x100()
+    let a = editor.pin_snap.PreciseRect.new(0.0, 0.0, 100.0, 100.0)
+    let b = editor.pin_snap.PreciseRect.new(100.0, 0.0, 100.0, 100.0)
+    let zoom: f32 = 1.0
+    for _ in 0u64..14u64 {
+        let next = zoom * (1.0f32 / 1.1f32)
+        let factor = next.to_f64() / zoom.to_f64()
+        a = editor.pin_snap.zoom_rect(a, 0, 0, factor)
+        b = editor.pin_snap.zoom_rect(b, 0, 0, factor)
+        zoom = next
+        assert editor.pin_snap.irect_right(editor.pin_snap.rounded_rect(a)) == editor.pin_snap.rounded_rect(b).x
+    }
+    let tiles: Vec<editor.pin_snap.TileImage> = [
+        editor.pin_snap.TileImage { id: 1u64, rect: a, pixels: pixels.clone(), width: 100u32, height: 100u32, zoom },
+        editor.pin_snap.TileImage { id: 2u64, rect: b, pixels: pixels.clone(), width: 100u32, height: 100u32, zoom },
+    ]
+    let .Some(img) = editor.pin_snap.compose(tiles.view_of()) else {
+        assert false
+        return
+    }
+    assert img.width == 200u32 && img.height == 100u32
+    let .Some(c0) = editor.pin_snap.crop(img.pixels.view_of(), img.width, img.height, editor.pin_snap.irect_ltrb(0, 0, 100, 100)) else {
+        assert false
+        return
+    }
+    let .Some(c1) = editor.pin_snap.crop(img.pixels.view_of(), img.width, img.height, editor.pin_snap.irect_ltrb(100, 0, 200, 100)) else {
+        assert false
+        return
+    }
+    assert c0 == pixels
+    assert c1 == pixels
+    let back = editor.pin_snap.rounded_rect(editor.pin_snap.zoom_rect(a, 0, 0, 1.0 / zoom.to_f64()))
+    assert back == editor.pin_snap.irect_ltrb(0, 0, 100, 100)
+}
+
+test "compose resamples mixed zoom and rejects oversized canvas" {
+    let red = mk_solid_bgra(2u32, 2u32, 0u8, 0u8, 255u8, 255u8)
+    let blue = mk_solid_bgra(2u32, 2u32, 255u8, 0u8, 0u8, 255u8)
+    let tiles: Vec<editor.pin_snap.TileImage> = [
+        editor.pin_snap.TileImage {
+            id: 1u64,
+            rect: editor.pin_snap.PreciseRect.new(0.0, 0.0, 2.0, 2.0),
+            pixels: red,
+            width: 2u32,
+            height: 2u32,
+            zoom: 1.0,
+        },
+        editor.pin_snap.TileImage {
+            id: 2u64,
+            rect: editor.pin_snap.PreciseRect.new(2.0, 0.0, 4.0, 4.0),
+            pixels: blue,
+            width: 2u32,
+            height: 2u32,
+            zoom: 2.0,
+        },
+    ]
+    let .Some(img) = editor.pin_snap.compose(tiles.view_of()) else {
+        assert false
+        return
+    }
+    assert img.width == 6u32 && img.height == 4u32
+    // (5, 0) resampled blue
+    assert img.pixels[5u64 * 4u64] == 255u8 && img.pixels[5u64 * 4u64 + 3u64] == 255u8
+    // (0, 3) transparent gap
+    assert img.pixels[3u64 * 6u64 * 4u64 + 3u64] == 0u8
+
+    // Oversized canvas > 16384 rejected
+    let dot = mk_solid_bgra(1u32, 1u32, 0u8, 0u8, 255u8, 255u8)
+    let huge: Vec<editor.pin_snap.TileImage> = [
+        editor.pin_snap.TileImage {
+            id: 1u64,
+            rect: editor.pin_snap.PreciseRect.new(0.0, 0.0, 1.0, 1.0),
+            pixels: dot.clone(),
+            width: 1u32,
+            height: 1u32,
+            zoom: 1.0,
+        },
+        editor.pin_snap.TileImage {
+            id: 2u64,
+            rect: editor.pin_snap.PreciseRect.new((editor.pin_snap.MAX_CANVAS_SIDE + 5).to_f64(), 0.0, 1.0, 1.0),
+            pixels: dot,
+            width: 1u32,
+            height: 1u32,
+            zoom: 1.0,
+        },
+    ]
+    assert editor.pin_snap.compose(huge.view_of()).is_none()
+}
+
+test "crop layout and flatten gaps" {
+    let canvas: Vec<u8> = [
+        0u8, 0u8, 0u8, 255u8, 1u8, 1u8, 1u8, 255u8, 2u8, 2u8, 2u8, 255u8,
+        3u8, 3u8, 3u8, 255u8, 4u8, 4u8, 4u8, 255u8, 5u8, 5u8, 5u8, 255u8,
+    ]
+    let .Some(cropped) = editor.pin_snap.crop(canvas.view_of(), 3u32, 2u32, editor.pin_snap.irect_ltrb(1, 0, 3, 2)) else {
+        assert false
+        return
+    }
+    assert cropped == [
+        1u8, 1u8, 1u8, 255u8, 2u8, 2u8, 2u8, 255u8,
+        4u8, 4u8, 4u8, 255u8, 5u8, 5u8, 5u8, 255u8,
+    ]
+    assert editor.pin_snap.crop(canvas.view_of(), 3u32, 2u32, editor.pin_snap.irect_ltrb(2, 0, 4, 1)).is_none()
+
+    let a = editor.pin_snap.PreciseRect.new(10.0, 10.0, 4.0, 4.0)
+    let b = editor.pin_snap.PreciseRect.new(14.0, 10.0, 4.0, 4.0)
+    let rs: Vec<editor.pin_snap.PreciseRect> = [a, b]
+    let zu: Vec<f32> = [2.0, 2.0]
+    let .Some(lu) = editor.pin_snap.layout(rs.view_of(), zu.view_of()) else {
+        assert false
+        return
+    }
+    assert lu.canvas == editor.pin_snap.irect_ltrb(0, 0, 4, 2)
+    assert editor.pin_snap.tile_dest(b, lu) == editor.pin_snap.irect_ltrb(2, 0, 4, 2)
+
+    let zm: Vec<f32> = [2.0, 1.0]
+    let .Some(lm) = editor.pin_snap.layout(rs.view_of(), zm.view_of()) else {
+        assert false
+        return
+    }
+    assert lm.k == 1.0
+    assert editor.pin_snap.tile_dest(b, lm) == editor.pin_snap.irect_ltrb(4, 0, 8, 4)
+
+    let gaps: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 255u8]
+    editor.pin_snap.flatten_gaps(mut gaps.slice_mut(0u64, gaps.len()), 255u8, 255u8, 255u8, 255u8)
+    assert gaps == [255u8, 255u8, 255u8, 255u8, 1u8, 2u8, 3u8, 255u8]
+}
+
+test "group attach detach zoom and close button holder" {
+    let pins: Vec<editor.pin_snap.PinLayoutState> = [
+        editor.pin_snap.PinLayoutState {
+            id: 1u64,
+            group: 1u64,
+            pixel_w: 100u32,
+            pixel_h: 100u32,
+            zoom: 1.0,
+            client_rect: core.geom.IRect { x: 0, y: 0, w: 100, h: 100 },
+        },
+        editor.pin_snap.PinLayoutState {
+            id: 2u64,
+            group: 2u64,
+            pixel_w: 100u32,
+            pixel_h: 100u32,
+            zoom: 1.0,
+            client_rect: core.geom.IRect { x: 100, y: 0, w: 100, h: 100 },
+        },
+    ]
+    assert editor.pin_snap.link_groups(mut pins.slice_mut(0u64, 2u64), 1u64, 2u64)
+    assert pins[0u64].group == 2u64 && pins[1u64].group == 2u64
+    // Top-right tile is #2
+    assert editor.pin_snap.close_button_holder(pins.view_of(), 2u64) == .Some(2u64)
+    // Zoom whole group about cursor (100, 50)
+    assert editor.pin_snap.zoom_pin_group(mut pins.slice_mut(0u64, 2u64), 0u64, 100, 50, editor.pin_snap.ZOOM_STEP)
+    assert editor.pin_snap.irect_right(pins[0u64].client_rect) == pins[1u64].client_rect.x
+    // Ctrl+D detach pin 1 into fresh group 99
+    assert editor.pin_snap.detach_from_group(mut pins.slice_mut(0u64, 2u64), 1u64, 99u64)
+    assert pins[0u64].group == 99u64 && pins[1u64].group == 2u64
+}
+
+test "flatten lands cross-seam rect on both tiles and preserves native size" {
+    let a = editor.pin_snap.TileImage {
+        id: 1u64,
+        rect: editor.pin_snap.PreciseRect.new(0.0, 0.0, 20.0, 20.0),
+        pixels: mk_solid_bgra(20u32, 20u32, 255u8, 255u8, 255u8, 255u8),
+        width: 20u32,
+        height: 20u32,
+        zoom: 1.0,
+    }
+    let b = editor.pin_snap.TileImage {
+        id: 2u64,
+        rect: editor.pin_snap.PreciseRect.new(20.0, 0.0, 20.0, 20.0),
+        pixels: mk_solid_bgra(20u32, 20u32, 255u8, 255u8, 255u8, 255u8),
+        width: 20u32,
+        height: 20u32,
+        zoom: 1.0,
+    }
+    let el = editor.document.Element {
+        id: 1u64,
+        bounds: core.geom.Rect { x: 4.0, y: 4.0, w: 32.0, h: 12.0 },
+        stroke: 0xFFFF0000u32,
+        stroke_width: 2.0,
+        shape: .Rect,
+    }
+    let els: Vec<editor.document.Element> = [el]
+    let ts: Vec<editor.pin_snap.TileImage> = [a, b]
+    let out = editor.pin_snap.flatten_annotations(els.view_of(), ts.view_of())
+    assert out.len() == 2u64
+    for ft in out {
+        assert ft.width == 20u32 && ft.height == 20u32
+        assert ft.zoom == 1.0
+        assert count_non_white(ft.pixels.view_of()) > 0u64
+    }
+
+    // Uniformly zoomed 2x group keeps 10x10 native resolution
+    let za = editor.pin_snap.TileImage {
+        id: 1u64,
+        rect: editor.pin_snap.PreciseRect.new(0.0, 0.0, 20.0, 20.0),
+        pixels: mk_solid_bgra(10u32, 10u32, 255u8, 255u8, 255u8, 255u8),
+        width: 10u32,
+        height: 10u32,
+        zoom: 2.0,
+    }
+    let zb = editor.pin_snap.TileImage {
+        id: 2u64,
+        rect: editor.pin_snap.PreciseRect.new(20.0, 0.0, 20.0, 20.0),
+        pixels: mk_solid_bgra(10u32, 10u32, 255u8, 255u8, 255u8, 255u8),
+        width: 10u32,
+        height: 10u32,
+        zoom: 2.0,
+    }
+    let elz = editor.document.Element {
+        id: 1u64,
+        bounds: core.geom.Rect { x: 2.0, y: 2.0, w: 36.0, h: 16.0 },
+        stroke: 0xFFFF0000u32,
+        stroke_width: 2.0,
+        shape: .Rect,
+    }
+    let elsz: Vec<editor.document.Element> = [elz]
+    let tsz: Vec<editor.pin_snap.TileImage> = [za, zb]
+    let outz = editor.pin_snap.flatten_annotations(elsz.view_of(), tsz.view_of())
+    assert outz.len() == 2u64
+    for ft in outz {
+        assert ft.width == 10u32 && ft.height == 10u32
+        assert std.f32.abs(ft.zoom - 2.0) < 1e-3
+        assert count_non_white(ft.pixels.view_of()) > 0u64
+    }
+}
+
+test "flatten after repeated zoom keeps original native size" {
+    let rect = editor.pin_snap.PreciseRect.new(0.0, 0.0, 100.0, 100.0)
+    let zoom: f32 = 1.0
+    for _ in 0u64..14u64 {
+        let next = zoom * (1.0f32 / 1.1f32)
+        rect = editor.pin_snap.zoom_rect(rect, 0, 0, next.to_f64() / zoom.to_f64())
+        zoom = next
+    }
+    let t = editor.pin_snap.TileImage {
+        id: 1u64,
+        rect,
+        pixels: mk_solid_bgra(100u32, 100u32, 255u8, 255u8, 255u8, 255u8),
+        width: 100u32,
+        height: 100u32,
+        zoom,
+    }
+    let el = editor.document.Element {
+        id: 1u64,
+        bounds: core.geom.Rect { x: 2.0, y: 2.0, w: 10.0, h: 10.0 },
+        stroke: 0xFFFF0000u32,
+        stroke_width: 2.0,
+        shape: .Rect,
+    }
+    let els: Vec<editor.document.Element> = [el]
+    let ts: Vec<editor.pin_snap.TileImage> = [t]
+    let out = editor.pin_snap.flatten_annotations(els.view_of(), ts.view_of())
+    assert out.len() == 1u64
+    assert out[0u64].width == 100u32 && out[0u64].height == 100u32
+    assert count_non_white(out[0u64].pixels.view_of()) > 0u64
+}

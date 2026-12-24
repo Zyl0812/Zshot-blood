@@ -1,0 +1,356 @@
+namespace core.hotkey
+
+/// Win32 modifier bitmask matching `zshot_platform.h` (`MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8`).
+pub const MOD_ALT: u32 = 1
+pub const MOD_CTRL: u32 = 2
+pub const MOD_SHIFT: u32 = 4
+pub const MOD_WIN: u32 = 8
+
+pub const VK_SNAPSHOT: u32 = 0x2C
+pub const VK_A: u32 = 0x41
+pub const VK_W: u32 = 0x57
+
+@derive(Copy, Eq, Show)
+pub enum HotkeyAction {
+    Region
+    CopyOnly
+    Fullscreen
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hotkey {
+    pub modifiers: u32 = 0
+    pub vk: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct HotkeyBindings {
+    pub region_key: core.hotkey.Hotkey = core.hotkey.Hotkey { modifiers: 3, vk: 0x41 }
+    pub copy_only: core.hotkey.Hotkey = core.hotkey.Hotkey { modifiers: 3, vk: 0x57 }
+    pub fullscreen: core.hotkey.Hotkey = core.hotkey.Hotkey { modifiers: 0, vk: 0x2C }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyEvent {
+    pub vk: u32 = 0
+    pub modifiers: u32 = 0
+    pub key_up: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct HotkeyDecision {
+    pub action: Option<core.hotkey.HotkeyAction> = .None
+    pub swallow: bool = false
+}
+
+/// Named modifier flags for constructing a `Hotkey` without positional booleans.
+@derive(Copy, Eq, Show)
+pub struct HotkeyMods {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub win: bool = false
+}
+
+pub fn HotkeyMods.to_mask(m: core.hotkey.HotkeyMods) -> u32 {
+    let mods: u32 = 0u32
+    if m.alt { mods |= core.hotkey.MOD_ALT }
+    if m.ctrl { mods |= core.hotkey.MOD_CTRL }
+    if m.shift { mods |= core.hotkey.MOD_SHIFT }
+    if m.win { mods |= core.hotkey.MOD_WIN }
+    mods
+}
+
+pub fn Hotkey.new(modifiers: u32, vk: u32) -> core.hotkey.Hotkey {
+    core.hotkey.Hotkey { modifiers: modifiers & 0xFu32, vk }
+}
+
+pub fn Hotkey.with_mods(mods: core.hotkey.HotkeyMods, vk: u32) -> core.hotkey.Hotkey {
+    core.hotkey.Hotkey { modifiers: mods.to_mask(), vk }
+}
+
+pub fn Hotkey.is_empty(h: core.hotkey.Hotkey) -> bool {
+    h.vk == 0u32
+}
+
+pub fn Hotkey.has_ctrl(h: core.hotkey.Hotkey) -> bool { (h.modifiers & core.hotkey.MOD_CTRL) != 0u32 }
+pub fn Hotkey.has_alt(h: core.hotkey.Hotkey) -> bool { (h.modifiers & core.hotkey.MOD_ALT) != 0u32 }
+pub fn Hotkey.has_shift(h: core.hotkey.Hotkey) -> bool { (h.modifiers & core.hotkey.MOD_SHIFT) != 0u32 }
+pub fn Hotkey.has_win(h: core.hotkey.Hotkey) -> bool { (h.modifiers & core.hotkey.MOD_WIN) != 0u32 }
+
+pub fn Hotkey.matches(h: core.hotkey.Hotkey, ev: core.hotkey.KeyEvent) -> bool {
+    h.vk != 0u32 && h.vk == ev.vk && (h.modifiers & 0xFu32) == (ev.modifiers & 0xFu32)
+}
+
+/// Packs `(modifiers << 16) | (vk & 0xFFFF)` matching `ZSHOT_PLAT_EV_HOTKEY_RECORDED`.
+pub fn pack_hotkey(h: core.hotkey.Hotkey) -> u64 {
+    ((h.modifiers & 0xFu32).to_u64() << 16u64) | (h.vk & 0xFFFFu32).to_u64()
+}
+
+/// Unpacks a `pack_hotkey` payload back to `Hotkey`.
+pub fn unpack_hotkey(packed: u64) -> core.hotkey.Hotkey {
+    core.hotkey.Hotkey {
+        modifiers: ((packed >> 16u64) & 0xFu64).to_u32(),
+        vk: (packed & 0xFFFFu64).to_u32(),
+    }
+}
+
+pub fn HotkeyBindings.defaults() -> core.hotkey.HotkeyBindings {
+    core.hotkey.HotkeyBindings {}
+}
+
+/// Parses settings strings, keeping each action's shipped default on an unparsable entry
+/// so a hand-edited typo never silently disables screenshots.
+pub fn HotkeyBindings.from_settings(stored: core.config.HotkeysConfig) -> core.hotkey.HotkeyBindings {
+    let d = core.hotkey.HotkeyBindings.defaults()
+    core.hotkey.HotkeyBindings {
+        region_key: core.hotkey.parse(stored.region_key) ?? d.region_key,
+        copy_only: core.hotkey.parse(stored.copy_only) ?? d.copy_only,
+        fullscreen: core.hotkey.parse(stored.fullscreen) ?? d.fullscreen,
+    }
+}
+
+pub fn HotkeyBindings.binding_for(b: core.hotkey.HotkeyBindings, action: core.hotkey.HotkeyAction) -> core.hotkey.Hotkey {
+    match action {
+        .Region => b.region_key
+        .CopyOnly => b.copy_only
+        .Fullscreen => b.fullscreen
+    }
+}
+
+pub fn HotkeyBindings.action_for_combo(b: core.hotkey.HotkeyBindings, ev: core.hotkey.KeyEvent) -> Option<core.hotkey.HotkeyAction> {
+    if b.region_key.matches(ev) { return .Some(.Region) }
+    if b.copy_only.matches(ev) { return .Some(.CopyOnly) }
+    if b.fullscreen.matches(ev) { return .Some(.Fullscreen) }
+    .None
+}
+
+/// Display name for every bindable Win32 virtual key (100% parity with Rust `hotkey::vk_name`).
+pub fn vk_name(vk: u32) -> Option<str> {
+    match vk {
+        0x08u32 => .Some("Backspace")
+        0x09u32 => .Some("Tab")
+        0x0Du32 => .Some("Enter")
+        0x1Bu32 => .Some("Esc")
+        0x20u32 => .Some("Space")
+        0x21u32 => .Some("PageUp")
+        0x22u32 => .Some("PageDown")
+        0x23u32 => .Some("End")
+        0x24u32 => .Some("Home")
+        0x25u32 => .Some("Left")
+        0x26u32 => .Some("Up")
+        0x27u32 => .Some("Right")
+        0x28u32 => .Some("Down")
+        0x2Cu32 => .Some("PrtSc")
+        0x2Du32 => .Some("Insert")
+        0x2Eu32 => .Some("Delete")
+        0x30u32 => .Some("0")
+        0x31u32 => .Some("1")
+        0x32u32 => .Some("2")
+        0x33u32 => .Some("3")
+        0x34u32 => .Some("4")
+        0x35u32 => .Some("5")
+        0x36u32 => .Some("6")
+        0x37u32 => .Some("7")
+        0x38u32 => .Some("8")
+        0x39u32 => .Some("9")
+        0x41u32 => .Some("A")
+        0x42u32 => .Some("B")
+        0x43u32 => .Some("C")
+        0x44u32 => .Some("D")
+        0x45u32 => .Some("E")
+        0x46u32 => .Some("F")
+        0x47u32 => .Some("G")
+        0x48u32 => .Some("H")
+        0x49u32 => .Some("I")
+        0x4Au32 => .Some("J")
+        0x4Bu32 => .Some("K")
+        0x4Cu32 => .Some("L")
+        0x4Du32 => .Some("M")
+        0x4Eu32 => .Some("N")
+        0x4Fu32 => .Some("O")
+        0x50u32 => .Some("P")
+        0x51u32 => .Some("Q")
+        0x52u32 => .Some("R")
+        0x53u32 => .Some("S")
+        0x54u32 => .Some("T")
+        0x55u32 => .Some("U")
+        0x56u32 => .Some("V")
+        0x57u32 => .Some("W")
+        0x58u32 => .Some("X")
+        0x59u32 => .Some("Y")
+        0x5Au32 => .Some("Z")
+        0x70u32 => .Some("F1")
+        0x71u32 => .Some("F2")
+        0x72u32 => .Some("F3")
+        0x73u32 => .Some("F4")
+        0x74u32 => .Some("F5")
+        0x75u32 => .Some("F6")
+        0x76u32 => .Some("F7")
+        0x77u32 => .Some("F8")
+        0x78u32 => .Some("F9")
+        0x79u32 => .Some("F10")
+        0x7Au32 => .Some("F11")
+        0x7Bu32 => .Some("F12")
+        0x7Cu32 => .Some("F13")
+        0x7Du32 => .Some("F14")
+        0x7Eu32 => .Some("F15")
+        0x7Fu32 => .Some("F16")
+        0x80u32 => .Some("F17")
+        0x81u32 => .Some("F18")
+        0x82u32 => .Some("F19")
+        0x83u32 => .Some("F20")
+        0x84u32 => .Some("F21")
+        0x85u32 => .Some("F22")
+        0x86u32 => .Some("F23")
+        0x87u32 => .Some("F24")
+        _ => .None
+    }
+}
+
+/// Case-insensitive lookup of a Win32 VK code from its display name.
+pub fn vk_from_name(name: str) -> Option<u32> {
+    for vk in 1u32..=0xFFu32 {
+        if core.hotkey.vk_name(vk) is .Some(label) {
+            if std.text.eq_fold(label, name) {
+                return .Some(vk)
+            }
+        }
+    }
+    .None
+}
+
+/// Canonical display order matching C# & Rust: `Ctrl+Alt+Shift+Win+<Key>`.
+pub fn format(h: core.hotkey.Hotkey) -> str {
+    let out = ""
+    if h.has_ctrl() { out.push("Ctrl+") }
+    if h.has_alt() { out.push("Alt+") }
+    if h.has_shift() { out.push("Shift+") }
+    if h.has_win() { out.push("Win+") }
+    let key_label = core.hotkey.vk_name(h.vk) ?? "?"
+    out.push(key_label)
+    out
+}
+
+/// Parses a hotkey string such as `"Ctrl+Alt+A"` or `"PrtSc"` (case-insensitive, tolerates spaces).
+pub fn parse(text: str) -> Option<core.hotkey.Hotkey> {
+    let ctrl = false
+    let alt = false
+    let shift = false
+    let win = false
+    let vk: Option<u32> = .None
+    let parts = text.split("+")
+    for i in 0u64..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() { continue }
+        if std.text.eq_fold(part, "ctrl") || std.text.eq_fold(part, "control") {
+            ctrl = true
+        } else if std.text.eq_fold(part, "alt") {
+            alt = true
+        } else if std.text.eq_fold(part, "shift") {
+            shift = true
+        } else if std.text.eq_fold(part, "win") {
+            win = true
+        } else {
+            vk = core.hotkey.vk_from_name(part)
+        }
+    }
+    let .Some(code) = vk else { return .None }
+    .Some(core.hotkey.Hotkey.with_mods(core.hotkey.HotkeyMods { ctrl, alt, shift, win }, code))
+}
+
+/// True for modifier virtual keys themselves (never complete a recorded combo).
+pub fn is_modifier_vk(vk: u32) -> bool {
+    match vk {
+        0x10u32 | 0x11u32 | 0x12u32 | 0xA0u32 | 0xA1u32 | 0xA2u32 | 0xA3u32 | 0xA4u32 | 0xA5u32 | 0x5Bu32 | 0x5Cu32 => true
+        _ => false
+    }
+}
+
+/// Decides whether a keyboard hook event triggers a bound action and should be swallowed.
+/// `VK_SNAPSHOT` fires on KeyUp; all other keys fire on KeyDown. Both edges of a bound combo
+/// are swallowed; unbound variants (e.g. `Win+PrtSc`) are never swallowed.
+pub fn decide(bindings: core.hotkey.HotkeyBindings, ev: core.hotkey.KeyEvent) -> core.hotkey.HotkeyDecision {
+    let bound = bindings.action_for_combo(ev)
+    let swallow = bound.is_some()
+    let fire = if ev.vk == core.hotkey.VK_SNAPSHOT { ev.key_up } else { !ev.key_up }
+    let action: Option<core.hotkey.HotkeyAction> = if fire { bound } else { .None }
+    core.hotkey.HotkeyDecision { action, swallow }
+}
+
+test "hotkey default bindings and pack round trip" {
+    let b = core.hotkey.HotkeyBindings.defaults()
+    assert !b.region_key.is_empty()
+    assert b.fullscreen.vk == 0x2Cu32
+    assert core.hotkey.format(b.region_key) == "Ctrl+Alt+A"
+    assert core.hotkey.format(b.copy_only) == "Ctrl+Alt+W"
+    assert core.hotkey.format(b.fullscreen) == "PrtSc"
+    assert core.hotkey.unpack_hotkey(core.hotkey.pack_hotkey(b.region_key)) == b.region_key
+}
+
+test "format and parse round trip" {
+    let samples: [core.hotkey.Hotkey; 5] = [
+        core.hotkey.Hotkey.new(0u32, core.hotkey.VK_SNAPSHOT),
+        core.hotkey.Hotkey.new(core.hotkey.MOD_CTRL | core.hotkey.MOD_ALT, core.hotkey.VK_A),
+        core.hotkey.Hotkey.new(core.hotkey.MOD_CTRL | core.hotkey.MOD_ALT | core.hotkey.MOD_SHIFT | core.hotkey.MOD_WIN, core.hotkey.VK_W),
+        core.hotkey.Hotkey.new(core.hotkey.MOD_SHIFT, 0x70u32),
+        core.hotkey.Hotkey.new(core.hotkey.MOD_CTRL, 0x30u32),
+    ]
+    for i in 0u64..5u64 {
+        let h = samples[i]
+        assert core.hotkey.parse(core.hotkey.format(h)) == .Some(h)
+    }
+    assert core.hotkey.parse("ctrl + ALT + a") == .Some(core.hotkey.Hotkey.new(core.hotkey.MOD_CTRL | core.hotkey.MOD_ALT, core.hotkey.VK_A))
+}
+
+test "from settings falls back to defaults on typos" {
+    let stored = core.config.HotkeysConfig {
+        region_key: "Ctrl+Nonsense",
+        copy_only: "",
+        fullscreen: "Shift+F5",
+    }
+    let b = core.hotkey.HotkeyBindings.from_settings(stored)
+    let d = core.hotkey.HotkeyBindings.defaults()
+    assert b.region_key == d.region_key
+    assert b.copy_only == d.copy_only
+    assert b.fullscreen == core.hotkey.Hotkey.new(core.hotkey.MOD_SHIFT, 0x74u32)
+}
+
+test "modifier keys never complete a combo" {
+    let mods: [u32; 6] = [0x10u32, 0x11u32, 0x12u32, 0xA2u32, 0xA3u32, 0x5Bu32]
+    for i in 0u64..6u64 {
+        assert core.hotkey.is_modifier_vk(mods[i])
+    }
+    assert !core.hotkey.is_modifier_vk(core.hotkey.VK_A)
+    assert !core.hotkey.is_modifier_vk(core.hotkey.VK_SNAPSHOT)
+}
+
+test "decide prtsc keyup and modifier matching" {
+    let b = core.hotkey.HotkeyBindings.defaults()
+
+    // PrtSc KeyUp fires Fullscreen and swallows
+    let d_up = core.hotkey.decide(b, core.hotkey.KeyEvent { vk: core.hotkey.VK_SNAPSHOT, modifiers: 0u32, key_up: true })
+    assert d_up.action == .Some(.Fullscreen) && d_up.swallow
+
+    // PrtSc KeyDown swallows without double-firing
+    let d_dn = core.hotkey.decide(b, core.hotkey.KeyEvent { vk: core.hotkey.VK_SNAPSHOT, modifiers: 0u32, key_up: false })
+    assert d_dn.action.is_none() && d_dn.swallow
+
+    // Win+PrtSc unbound -> not swallowed
+    let d_win = core.hotkey.decide(b, core.hotkey.KeyEvent { vk: core.hotkey.VK_SNAPSHOT, modifiers: core.hotkey.MOD_WIN, key_up: true })
+    assert d_win.action.is_none() && !d_win.swallow
+
+    // Ctrl+Alt+A KeyDown fires Region
+    let ca = core.hotkey.MOD_CTRL | core.hotkey.MOD_ALT
+    let d_reg = core.hotkey.decide(b, core.hotkey.KeyEvent { vk: core.hotkey.VK_A, modifiers: ca, key_up: false })
+    assert d_reg.action == .Some(.Region) && d_reg.swallow
+
+    // Ctrl+Alt+Shift+A does not match
+    let cas = ca | core.hotkey.MOD_SHIFT
+    let d_cas = core.hotkey.decide(b, core.hotkey.KeyEvent { vk: core.hotkey.VK_A, modifiers: cas, key_up: false })
+    assert d_cas.action.is_none() && !d_cas.swallow
+
+    // Ctrl+Alt+W fires CopyOnly
+    let d_cp = core.hotkey.decide(b, core.hotkey.KeyEvent { vk: core.hotkey.VK_W, modifiers: ca, key_up: false })
+    assert d_cp.action == .Some(.CopyOnly) && d_cp.swallow
+}

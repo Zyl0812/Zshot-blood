@@ -1,0 +1,7 @@
+Package {
+    name: "ai"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "native_ai", allow_ffi: true }
+    ]
+}

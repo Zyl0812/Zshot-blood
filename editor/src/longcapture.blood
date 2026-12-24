@@ -1,0 +1,558 @@
+namespace editor.longcapture
+
+// Long-screenshot stitching math: fast @overflow(wrap) BGRA->luma conversion,
+// AVX2 SIMD + row-early-exit vertical SAD alignment with uniqueness guard,
+// height budget bookkeeping, and growing BGRA Stitcher (16384px cap).
+// Exact parity with `crates/zshot/src/longcapture.rs`.
+
+pub const MAX_LONG_HEIGHT: u32 = 16384
+
+@overflow(wrap)
+pub fn bgra_pixel_to_gray(b: u8, g: u8, r: u8) -> u8 {
+    ((29u32 * b.to_u32() + 150u32 * g.to_u32() + 77u32 * r.to_u32()) >> 8u32).to_u8()
+}
+
+/// BGRA8 -> 8-bit luma using exact weights `(29*B + 150*G + 77*R) >> 8`.
+@overflow(wrap)
+pub fn bgra_to_gray(bgra: [u8], width: u64, height: u64) -> Vec<u8> {
+    let n = width * height
+    let max_px = bgra.len() / 4u64
+    let count = if n < max_px { n } else { max_px }
+    let gray: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0u64..count {
+        let off = i * 4u64
+        let b = bgra[off].to_u32()
+        let g = bgra[off + 1u64].to_u32()
+        let r = bgra[off + 2u64].to_u32()
+        gray[i] = ((b * 29u32 + g * 150u32 + r * 77u32) >> 8u32).to_u8()
+    }
+    gray
+}
+
+/// Outcome of aligning one frame against the previous. `offset_y` counts the
+/// overlapping rows to skip at the top of `current`; new content is `[offset_y..height)`.
+@derive(Copy, Eq, Show)
+pub struct FrameAlignResult {
+    pub offset_y: u64
+    pub score: f64
+    pub accepted: bool
+}
+
+pub fn FrameAlignResult.rejected() -> editor.longcapture.FrameAlignResult {
+    editor.longcapture.FrameAlignResult {
+        offset_y: 0u64,
+        score: 0.0,
+        accepted: false,
+    }
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Fast row SAD using 32-byte AVX2 SIMD (`u8x32` abs-diff + `usdot`) with scalar tail.
+@overflow(wrap)
+priv fn row_sad(prev: [u8], p_off: u64, curr: [u8], c_off: u64, width: u64) -> u64 {
+    let sad: u64 = 0
+    let i: u64 = 0
+    if width >= 32u64 {
+        let ones = std.simd.i8x32.splat(1i8)
+        let acc = std.simd.i32x8.splat(0i32)
+        let simd_end = width - (width % 32u64)
+        while i < simd_end {
+            let a = std.simd.u8x32.load(prev, p_off + i)
+            let b = std.simd.u8x32.load(curr, c_off + i)
+            let d = std.simd.u8x32.sat_add(std.simd.u8x32.sat_sub(a, b), std.simd.u8x32.sat_sub(b, a))
+            acc = std.simd.u8x32.usdot(acc, d, ones)
+            i += 32u64
+        }
+        sad += std.simd.i32x8.reduce_add(acc).to_u64()
+    }
+    while i < width {
+        sad += abs_diff_u8(prev[p_off + i], curr[c_off + i])
+        i += 1u64
+    }
+    sad
+}
+
+/// Finds `previous`'s bottom strip inside `current` via row-early-exit vertical SAD
+/// with uniqueness guard (`runner_up > 2 * best_sad`). Exact parity with Rust `longcapture.rs`.
+@overflow(wrap)
+pub fn align_vertical(
+    previous: [u8],
+    current: [u8],
+    width: u64,
+    height: u64,
+    strip_height: u64,
+    accept_score: f64,
+) -> editor.longcapture.FrameAlignResult {
+    if width == 0u64 || height == 0u64 {
+        return editor.longcapture.FrameAlignResult.rejected()
+    }
+    let total = width * height
+    if previous.len() < total || current.len() < total {
+        return editor.longcapture.FrameAlignResult.rejected()
+    }
+
+    let max_strip = if height / 3u64 > 4u64 { height / 3u64 } else { 4u64 }
+    let strip = if strip_height < 4u64 {
+        4u64
+    } else if strip_height > max_strip {
+        max_strip
+    } else {
+        strip_height
+    }
+    if height <= strip {
+        return editor.longcapture.FrameAlignResult.rejected()
+    }
+    let search_max = height - strip
+    let prev_start = (height - strip) * width
+    let sads: Vec<u64> = Vec.with_capacity(search_max + 1u64)
+    let best_so_far: u64 = std.u64.MAX
+
+    for y in 0u64..=search_max {
+        let curr_start = y * width
+        let limit = best_so_far.saturating_mul(2u64)
+        let sad: u64 = 0
+        let abandoned = for row in 0u64..strip {
+            sad += row_sad(previous, prev_start + row * width, current, curr_start + row * width, width)
+            if sad > limit {
+                break true
+            }
+        } else {
+            false
+        }
+        if abandoned {
+            sads.push(std.u64.MAX)
+            continue
+        }
+        if sad < best_so_far {
+            best_so_far = sad
+        }
+        sads.push(sad)
+    }
+
+    // Strict `<` preserves first minimum tie-break matching Rust's `min_by_key`.
+    let best_y: u64 = 0
+    let best_sad: u64 = sads[0u64]
+    for y in 1u64..=search_max {
+        if sads[y] < best_sad {
+            best_sad = sads[y]
+            best_y = y
+        }
+    }
+
+    let runner_up: u64 = std.u64.MAX
+    for y in 0u64..=search_max {
+        if abs_diff_u64(y, best_y) > strip && sads[y] < runner_up {
+            runner_up = sads[y]
+        }
+    }
+
+    let denom = (strip * width * 255u64).to_f64()
+    let score = 1.0 - best_sad.to_f64() / denom
+    let accepted = score >= accept_score && runner_up > best_sad.saturating_mul(2u64)
+    let offset_y = if best_y + strip < height { best_y + strip } else { height }
+    editor.longcapture.FrameAlignResult { offset_y, score, accepted }
+}
+
+/// Height-budget accounting separate from pixel storage (default 16384px).
+pub struct LongImageBuffer {
+    priv max_height: u64 = 16384
+    priv total_height: u64 = 0
+    priv segment_heights: Vec<u64> = []
+}
+
+pub fn LongImageBuffer.new(max_height: u64) -> editor.longcapture.LongImageBuffer {
+    let mh = if max_height < 1u64 { 1u64 } else { max_height }
+    editor.longcapture.LongImageBuffer {
+        max_height: mh,
+        total_height: 0u64,
+        segment_heights: [],
+    }
+}
+
+pub fn LongImageBuffer.default_budget() -> editor.longcapture.LongImageBuffer {
+    editor.longcapture.LongImageBuffer.new(MAX_LONG_HEIGHT.to_u64())
+}
+
+pub fn LongImageBuffer.max_height(b: editor.longcapture.LongImageBuffer) -> u64 { b.max_height }
+pub fn LongImageBuffer.total_height(b: editor.longcapture.LongImageBuffer) -> u64 { b.total_height }
+pub fn LongImageBuffer.segment_count(b: editor.longcapture.LongImageBuffer) -> u64 { b.segment_heights.len() }
+
+pub fn LongImageBuffer.can_append(b: editor.longcapture.LongImageBuffer, height: u64) -> bool {
+    height > 0u64 && b.total_height + height <= b.max_height
+}
+
+pub fn LongImageBuffer.try_append(mut b: editor.longcapture.LongImageBuffer, height: u64) -> bool {
+    if !b.can_append(height) {
+        return false
+    }
+    b.segment_heights.push(height)
+    b.total_height += height
+    true
+}
+
+pub struct StitchedImage {
+    pub pixels: Vec<u8>
+    pub width: u32
+    pub height: u32
+}
+
+/// Growing packed BGRA8 pixel buffer for long-screenshot stitching (16384px cap).
+pub struct Stitcher {
+    priv width: u64
+    priv max_height: u64
+    priv heights: Vec<u64>
+    priv pixels: Vec<u8>
+}
+
+pub fn Stitcher.new(width: u64, first_frame_height: u64, max_height: u64) -> Option<editor.longcapture.Stitcher> {
+    let mh = if max_height < 1u64 { 1u64 } else { max_height }
+    if width == 0u64 || first_frame_height == 0u64 || first_frame_height > mh {
+        return .None
+    }
+    let heights: Vec<u64> = [first_frame_height]
+    let pixels: Vec<u8> = Vec.filled(width * 4u64 * first_frame_height, 0u8)
+    .Some(editor.longcapture.Stitcher {
+        width,
+        max_height: mh,
+        heights,
+        pixels,
+    })
+}
+
+pub fn Stitcher.width(s: editor.longcapture.Stitcher) -> u64 { s.width }
+pub fn Stitcher.max_height(s: editor.longcapture.Stitcher) -> u64 { s.max_height }
+pub fn Stitcher.segment_count(s: editor.longcapture.Stitcher) -> u64 { s.heights.len() }
+
+pub fn Stitcher.total_height(s: editor.longcapture.Stitcher) -> u64 {
+    let sum: u64 = 0
+    for h in s.heights {
+        sum += h
+    }
+    sum
+}
+
+pub fn Stitcher.pixels_view(s: editor.longcapture.Stitcher) -> [u8] {
+    s.pixels.view_of()
+}
+
+/// Writes the first frame's reserved rows into the buffer.
+@overflow(wrap)
+pub fn Stitcher.fill_first(mut s: editor.longcapture.Stitcher, frame_bgra: [u8]) -> bool {
+    if s.heights.is_empty() {
+        return false
+    }
+    let rows = s.heights[0u64]
+    let bytes = rows * s.width * 4u64
+    if frame_bgra.len() < bytes {
+        return false
+    }
+    for i in 0u64..bytes {
+        s.pixels[i] = frame_bgra[i]
+    }
+    true
+}
+
+/// Appends rows `[offset_y..frame_height)` of `frame_bgra` (packed stride `frame_width * 4`).
+/// Rejects width mismatch, zero new rows, or over-budget appends without mutating state.
+@overflow(wrap)
+pub fn Stitcher.append(
+    mut s: editor.longcapture.Stitcher,
+    frame_bgra: [u8],
+    frame_width: u64,
+    frame_height: u64,
+    offset_y: u64,
+) -> bool {
+    if frame_width != s.width || frame_bgra.len() < frame_width * 4u64 * frame_height {
+        return false
+    }
+    let new_rows = frame_height.saturating_sub(offset_y)
+    if new_rows == 0u64 {
+        return false
+    }
+    let total = s.total_height()
+    if total + new_rows > s.max_height {
+        return false
+    }
+    let row_bytes = s.width * 4u64
+    let start = offset_y * row_bytes
+    let end = frame_height * row_bytes
+    s.pixels.push_bytes(frame_bgra[start..end])
+    s.heights.push(new_rows)
+    true
+}
+
+/// Consumes the stitcher and returns `(pixels, width, height)` with tight stride `width * 4`.
+pub fn Stitcher.into_pixels(move s: editor.longcapture.Stitcher) -> editor.longcapture.StitchedImage {
+    let h = s.total_height().to_u32()
+    let w = s.width.to_u32()
+    editor.longcapture.StitchedImage { pixels: s.pixels, width: w, height: h }
+}
+
+// --- Tests (ported from crates/zshot/src/longcapture.rs + wide SIMD + scroll > height + 16384 cap) ---
+
+@overflow(wrap)
+priv fn lcg_gray_frame(height: u64, width: u64, seed: u32) -> Vec<u8> {
+    let state = seed
+    let out: Vec<u8> = Vec.with_capacity(height * width)
+    for _ in 0u64..(height * width) {
+        state = state * 1664525u32 + 1013904223u32
+        out.push((state >> 24u32).to_u8())
+    }
+    out
+}
+
+priv fn scroll_frame(prev: [u8], width: u64, height: u64, k: u64, new_seed: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height)
+    let keep_start = k * width
+    let total = width * height
+    for i in keep_start..total {
+        out.push(prev[i])
+    }
+    let fresh = lcg_gray_frame(k, width, new_seed)
+    for b in fresh {
+        out.push(b)
+    }
+    out
+}
+
+/// Full-SAD naive reference implementation to verify early-exit + SIMD SAD equivalence.
+@overflow(wrap)
+priv fn align_vertical_naive(
+    previous: [u8],
+    current: [u8],
+    width: u64,
+    height: u64,
+    strip_height: u64,
+    accept_score: f64,
+) -> editor.longcapture.FrameAlignResult {
+    if width == 0u64 || height == 0u64 {
+        return editor.longcapture.FrameAlignResult.rejected()
+    }
+    let total = width * height
+    if previous.len() < total || current.len() < total {
+        return editor.longcapture.FrameAlignResult.rejected()
+    }
+    let max_strip = if height / 3u64 > 4u64 { height / 3u64 } else { 4u64 }
+    let strip = if strip_height < 4u64 {
+        4u64
+    } else if strip_height > max_strip {
+        max_strip
+    } else {
+        strip_height
+    }
+    if height <= strip {
+        return editor.longcapture.FrameAlignResult.rejected()
+    }
+    let search_max = height - strip
+    let prev_start = (height - strip) * width
+    let len = strip * width
+    let sads: Vec<u64> = Vec.with_capacity(search_max + 1u64)
+    for y in 0u64..=search_max {
+        let curr_start = y * width
+        let sad: u64 = 0
+        for i in 0u64..len {
+            sad += abs_diff_u8(previous[prev_start + i], current[curr_start + i])
+        }
+        sads.push(sad)
+    }
+    let best_y: u64 = 0
+    let best_sad = sads[0u64]
+    for y in 1u64..=search_max {
+        if sads[y] < best_sad {
+            best_sad = sads[y]
+            best_y = y
+        }
+    }
+    let runner_up: u64 = std.u64.MAX
+    for y in 0u64..=search_max {
+        if abs_diff_u64(y, best_y) > strip && sads[y] < runner_up {
+            runner_up = sads[y]
+        }
+    }
+    let score = 1.0 - best_sad.to_f64() / (len * 255u64).to_f64()
+    let accepted = score >= accept_score && runner_up > best_sad.saturating_mul(2u64)
+    let offset_y = if best_y + strip < height { best_y + strip } else { height }
+    editor.longcapture.FrameAlignResult { offset_y, score, accepted }
+}
+
+test "longcapture luma weights" {
+    assert editor.longcapture.bgra_pixel_to_gray(0u8, 0u8, 0u8) == 0u8
+    assert editor.longcapture.bgra_pixel_to_gray(255u8, 255u8, 255u8) == 255u8
+    let red: Vec<u8> = [0u8, 0u8, 255u8, 255u8]
+    let green: Vec<u8> = [0u8, 255u8, 0u8, 255u8]
+    let blue: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    let white: Vec<u8> = [255u8, 255u8, 255u8, 255u8]
+    let white_a0: Vec<u8> = [255u8, 255u8, 255u8, 0u8]
+    assert editor.longcapture.bgra_to_gray(red.view_of(), 1u64, 1u64) == [76u8]
+    assert editor.longcapture.bgra_to_gray(green.view_of(), 1u64, 1u64) == [149u8]
+    assert editor.longcapture.bgra_to_gray(blue.view_of(), 1u64, 1u64) == [28u8]
+    assert editor.longcapture.bgra_to_gray(white.view_of(), 1u64, 1u64) == [255u8]
+    assert editor.longcapture.bgra_to_gray(white_a0.view_of(), 1u64, 1u64) == [255u8]
+}
+
+test "identical frames have no new content" {
+    let frame = lcg_gray_frame(32u64, 8u64, 0x12345678u32)
+    let r = editor.longcapture.align_vertical(frame.view_of(), frame.view_of(), 8u64, 32u64, 8u64, 0.35)
+    assert r.accepted
+    assert r.offset_y == 32u64
+    assert std.f64.abs(r.score - 1.0) < 1e-9
+}
+
+test "scrolled by k appends k rows" {
+    let prev = lcg_gray_frame(32u64, 8u64, 0x12345678u32)
+    let curr = scroll_frame(prev.view_of(), 8u64, 32u64, 5u64, 0xABCDEF01u32)
+    let r = editor.longcapture.align_vertical(prev.view_of(), curr.view_of(), 8u64, 32u64, 8u64, 0.35)
+    assert r.accepted
+    assert r.offset_y == 27u64
+}
+
+test "unrelated frames and scroll exceeding height are rejected" {
+    let a = lcg_gray_frame(32u64, 8u64, 7u32)
+    let b = lcg_gray_frame(32u64, 8u64, 0xDEADBEEFu32)
+    let r = editor.longcapture.align_vertical(a.view_of(), b.view_of(), 8u64, 32u64, 8u64, 0.9)
+    assert !r.accepted
+    // Even with a loose score threshold, a full-height jump (zero overlap) fails uniqueness/score.
+    let w_a = lcg_gray_frame(48u64, 75u64, 0x11111111u32)
+    let w_b = lcg_gray_frame(48u64, 75u64, 0x99999999u32)
+    let r2 = editor.longcapture.align_vertical(w_a.view_of(), w_b.view_of(), 75u64, 48u64, 12u64, 0.35)
+    assert !r2.accepted
+}
+
+test "ambiguous blank matches are rejected" {
+    let frame: Vec<u8> = Vec.filled(8u64 * 32u64, 255u8)
+    let r = editor.longcapture.align_vertical(frame.view_of(), frame.view_of(), 8u64, 32u64, 8u64, 0.35)
+    assert !r.accepted
+}
+
+test "tiny and empty frames cannot align" {
+    let frame: Vec<u8> = Vec.filled(16u64, 128u8)
+    let r = editor.longcapture.align_vertical(frame.view_of(), frame.view_of(), 4u64, 4u64, 8u64, 0.35)
+    assert !r.accepted
+    assert r.offset_y == 0u64
+    let empty: Vec<u8> = []
+    let r2 = editor.longcapture.align_vertical(empty.view_of(), empty.view_of(), 0u64, 0u64, 8u64, 0.35)
+    assert !r2.accepted
+}
+
+test "early exit simd sad matches naive full sad" {
+    // Test both narrow (<32px, scalar) and wide (75px = 2x32 SIMD + 11 tail) frames!
+    let widths = [8u64, 75u64]
+    let scores = [0.35f64, 0.9]
+    for wi in 0u64..2u64 {
+        let w = widths[wi]
+        let h: u64 = 32
+        let strip: u64 = 8
+        let id_f = lcg_gray_frame(h, w, 0x1u32)
+        let sc_p = lcg_gray_frame(h, w, 0x2u32)
+        let sc_c = scroll_frame(sc_p.view_of(), w, h, 5u64, 0x3u32)
+        let un_a = lcg_gray_frame(h, w, 0x4u32)
+        let un_b = lcg_gray_frame(h, w, 0x5u32)
+        let blank: Vec<u8> = Vec.filled(w * h, 255u8)
+
+        for si in 0u64..2u64 {
+            let acc = scores[si]
+            // Case 1: identical
+            let f1 = editor.longcapture.align_vertical(id_f.view_of(), id_f.view_of(), w, h, strip, acc)
+            let n1 = align_vertical_naive(id_f.view_of(), id_f.view_of(), w, h, strip, acc)
+            assert f1.offset_y == n1.offset_y && f1.accepted == n1.accepted && std.f64.abs(f1.score - n1.score) < 1e-9
+            // Case 2: scrolled
+            let f2 = editor.longcapture.align_vertical(sc_p.view_of(), sc_c.view_of(), w, h, strip, acc)
+            let n2 = align_vertical_naive(sc_p.view_of(), sc_c.view_of(), w, h, strip, acc)
+            assert f2.offset_y == n2.offset_y && f2.accepted == n2.accepted && std.f64.abs(f2.score - n2.score) < 1e-9
+            // Case 3: unrelated
+            let f3 = editor.longcapture.align_vertical(un_a.view_of(), un_b.view_of(), w, h, strip, acc)
+            let n3 = align_vertical_naive(un_a.view_of(), un_b.view_of(), w, h, strip, acc)
+            assert f3.offset_y == n3.offset_y && f3.accepted == n3.accepted && std.f64.abs(f3.score - n3.score) < 1e-9
+            // Case 4: blank
+            let f4 = editor.longcapture.align_vertical(blank.view_of(), blank.view_of(), w, h, strip, acc)
+            let n4 = align_vertical_naive(blank.view_of(), blank.view_of(), w, h, strip, acc)
+            assert f4.offset_y == n4.offset_y && f4.accepted == n4.accepted && std.f64.abs(f4.score - n4.score) < 1e-9
+            // Case 5: noisy scrolled (non-zero best_sad exercising early-exit limit = 2*best_so_far & uniqueness)
+            let noisy = sc_c.clone()
+            for i in 0u64..noisy.len() {
+                if i % 7u64 == 0u64 {
+                    noisy[i] = if noisy[i] < 252u8 { noisy[i] + 3u8 } else { noisy[i] - 3u8 }
+                }
+            }
+            let f5 = editor.longcapture.align_vertical(sc_p.view_of(), noisy.view_of(), w, h, strip, acc)
+            let n5 = align_vertical_naive(sc_p.view_of(), noisy.view_of(), w, h, strip, acc)
+            assert f5.offset_y == n5.offset_y && f5.accepted == n5.accepted && std.f64.abs(f5.score - n5.score) < 1e-9
+        }
+    }
+}
+
+test "buffer stops at max height including 16384 cap" {
+    let buf = editor.longcapture.LongImageBuffer.new(20u64)
+    assert buf.try_append(10u64)
+    assert buf.try_append(10u64)
+    assert !buf.can_append(1u64)
+    assert !buf.try_append(1u64)
+    assert buf.total_height() == 20u64
+    assert buf.segment_count() == 2u64
+    assert !buf.try_append(0u64)
+
+    let def = editor.longcapture.LongImageBuffer.default_budget()
+    assert def.max_height() == 16384u64
+    assert def.try_append(16384u64)
+    assert !def.try_append(1u64)
+}
+
+test "stitcher appends only new rows and enforces budget" {
+    let .Some(s) = editor.longcapture.Stitcher.new(2u64, 4u64, 16u64) else {
+        assert false
+        return
+    }
+    // Second frame: 4 rows of 2 BGRA pixels each; last row (row 3) is [9,10,11,12] repeated.
+    let second: Vec<u8> = [
+        5u8, 6u8, 7u8, 8u8, 5u8, 6u8, 7u8, 8u8,
+        1u8, 2u8, 3u8, 4u8, 1u8, 2u8, 3u8, 4u8,
+        5u8, 6u8, 7u8, 8u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 9u8, 10u8, 11u8, 12u8,
+    ]
+    assert s.append(second.view_of(), 2u64, 4u64, 3u64)
+    assert s.total_height() == 5u64
+    assert s.segment_count() == 2u64
+    let res = s.into_pixels()
+    assert res.width == 2u32 && res.height == 5u32
+    assert res.pixels[32u64] == 9u8 && res.pixels[33u64] == 10u8
+    assert res.pixels[36u64] == 9u8 && res.pixels[39u64] == 12u8
+
+    // fill_first valid and short rejection
+    let .Some(sf) = editor.longcapture.Stitcher.new(2u64, 2u64, 8u64) else {
+        assert false
+        return
+    }
+    let frame9: Vec<u8> = Vec.filled(16u64, 9u8)
+    assert sf.fill_first(frame9.view_of())
+    assert sf.segment_count() == 1u64
+    assert sf.into_pixels().pixels == frame9
+
+    let .Some(sf2) = editor.longcapture.Stitcher.new(2u64, 2u64, 8u64) else {
+        assert false
+        return
+    }
+    let short_buf: Vec<u8> = [1u8, 1u8, 1u8]
+    assert !sf2.fill_first(short_buf.view_of())
+    assert sf2.into_pixels().pixels == Vec.filled(16u64, 0u8)
+
+    // Over-budget, wrong width, and oversized first frame
+    let .Some(sb) = editor.longcapture.Stitcher.new(2u64, 2u64, 4u64) else {
+        assert false
+        return
+    }
+    let three_rows: Vec<u8> = Vec.filled(24u64, 0u8)
+    assert !sb.append(three_rows.view_of(), 2u64, 3u64, 0u64)
+    assert sb.total_height() == 2u64
+    let wrong_w: Vec<u8> = Vec.filled(24u64, 0u8)
+    assert !sb.append(wrong_w.view_of(), 3u64, 2u64, 0u64)
+    assert sb.total_height() == 2u64
+    assert editor.longcapture.Stitcher.new(2u64, 5u64, 4u64).is_none()
+    assert editor.longcapture.Stitcher.new(1u64, 16385u64, editor.longcapture.MAX_LONG_HEIGHT.to_u64()).is_none()
+}

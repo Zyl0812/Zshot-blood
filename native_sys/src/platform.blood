@@ -1,0 +1,300 @@
+namespace native_sys.platform
+
+pub const WM_HOTKEY: u32 = 0x8000
+pub const WM_HOTKEY_RECORDED: u32 = 0x8001
+pub const WM_SETTINGS: u32 = 0x8002
+pub const WM_PIN_MENU: u32 = 0x8003
+pub const WM_TRAYICON: u32 = 0x8004
+pub const WM_READY_SENTINEL: u32 = 0x8020
+
+pub const ACT_REGION: u32 = 1
+pub const ACT_COPY_ONLY: u32 = 2
+pub const ACT_FULLSCREEN: u32 = 3
+
+pub const MOD_ALT: u32 = 1
+pub const MOD_CTRL: u32 = 2
+pub const MOD_SHIFT: u32 = 4
+pub const MOD_WIN: u32 = 8
+
+pub const EV_NONE: u32 = 0
+pub const EV_HOTKEY: u32 = 1
+pub const EV_HOTKEY_RECORDED: u32 = 2
+pub const EV_TRAY_CMD: u32 = 3
+pub const EV_PIN_MENU: u32 = 4
+pub const EV_OPEN_SETTINGS: u32 = 5
+pub const EV_QUIT: u32 = 6
+
+pub const TRAY_CMD_NONE: u32 = 0
+pub const TRAY_CMD_REGION: u32 = 1
+pub const TRAY_CMD_COPY_ONLY: u32 = 2
+pub const TRAY_CMD_FULLSCREEN: u32 = 3
+pub const TRAY_CMD_SETTINGS: u32 = 4
+pub const TRAY_CMD_QUIT: u32 = 5
+
+pub const FOLDER_LOCAL_APPDATA: u32 = 0
+pub const FOLDER_PICTURES: u32 = 1
+pub const FOLDER_EXE_DIR: u32 = 2
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct RectI {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct PointI {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct HotkeySpec {
+    pub modifiers: u32 = 0
+    pub vk: u32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct HotkeyBindingsC {
+    pub region_key: native_sys.platform.HotkeySpec = native_sys.platform.HotkeySpec {}
+    pub copy_only: native_sys.platform.HotkeySpec = native_sys.platform.HotkeySpec {}
+    pub fullscreen: native_sys.platform.HotkeySpec = native_sys.platform.HotkeySpec {}
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct PlatEvent {
+    pub kind: u32 = 0
+    pub flags: u32 = 0
+    pub param1: u64 = 0
+    pub param2: u64 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct LocalTime {
+    pub year: u16 = 0
+    pub month: u16 = 0
+    pub day: u16 = 0
+    pub hour: u16 = 0
+    pub minute: u16 = 0
+    pub second: u16 = 0
+    pub millis: u16 = 0
+    pub pad: u16 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct SnapWindow {
+    pub hwnd: u64 = 0
+    pub rect: native_sys.platform.RectI = native_sys.platform.RectI {}
+}
+
+pub extern service PlatformSys {
+    fn set_dpi_aware() = "zshot_plat_set_dpi_aware"
+    fn single_instance_acquire() -> u64 = "zshot_plat_single_instance_acquire"
+    fn single_instance_release(handle: u64) = "zshot_plat_single_instance_release"
+    fn qpc_ns() -> u64 = "zshot_plat_qpc_ns"
+    fn working_set_bytes() -> u64 = "zshot_plat_working_set_bytes"
+    fn private_bytes() -> u64 = "zshot_plat_private_bytes"
+    fn local_time(mut out: native_sys.platform.LocalTime) = "zshot_plat_local_time"
+    fn sleep_ms(ms: u32) = "zshot_plat_sleep_ms"
+    fn is_d3d_fullscreen() -> i32 = "zshot_plat_is_d3d_fullscreen"
+    fn attach_console() -> i32 = "zshot_plat_attach_console"
+    fn write_stdout(utf8: [u8]) -> i32 = "zshot_plat_write_stdout"
+
+    fn host_create() -> u64 = "zshot_plat_host_create"
+    fn host_destroy(host: u64) = "zshot_plat_host_destroy"
+    fn host_hwnd(host: u64) -> u64 = "zshot_plat_host_hwnd"
+    fn set_event_cb(
+        host: u64,
+        cb: std.ffi.CFn<fn(u64, native_sys.platform.PlatEvent) -> ()>,
+        cb_ctx: u64,
+    ) = "zshot_plat_set_event_cb"
+    fn test_cb_slot() -> u64 = "zshot_plat_test_cb_slot"
+
+    fn hook_install(host: u64, bindings: native_sys.platform.HotkeyBindingsC) -> i32 = "zshot_plat_hook_install"
+    fn hook_uninstall(host: u64) = "zshot_plat_hook_uninstall"
+    fn hook_update(host: u64, bindings: native_sys.platform.HotkeyBindingsC) -> i32 = "zshot_plat_hook_update"
+    fn hook_start_record(host: u64) -> i32 = "zshot_plat_hook_start_record"
+    fn hook_stop_record(host: u64) = "zshot_plat_hook_stop_record"
+
+    fn tray_create(host: u64, region_hint: [u8], copy_hint: [u8], full_hint: [u8]) -> i32 = "zshot_plat_tray_create"
+    fn tray_update_hints(host: u64, region_hint: [u8], copy_hint: [u8], full_hint: [u8]) = "zshot_plat_tray_update_hints"
+    fn tray_destroy(host: u64) = "zshot_plat_tray_destroy"
+
+    fn poll_events(host: u64, wait_ms: u32, mut out: [native_sys.platform.PlatEvent]) -> u64 = "zshot_plat_poll_events"
+    fn post_quit(host: u64) = "zshot_plat_post_quit"
+    fn post_app_msg(host: u64, wm_id: u32, wparam: u64, lparam: i64) -> i32 = "zshot_plat_post_app_msg"
+
+    fn clipboard_set_dib(bgra: [u8], w: u32, h: u32, stride: u32) -> i32 = "zshot_plat_clipboard_set_dib"
+    fn clipboard_get_dib(mut out_w: u32, mut out_h: u32, mut out_bgra: [u8]) -> u64 = "zshot_plat_clipboard_get_dib"
+    fn clipboard_set_text(utf8: [u8]) -> i32 = "zshot_plat_clipboard_set_text"
+    fn clipboard_get_text(mut out: [u8]) -> u64 = "zshot_plat_clipboard_get_text"
+
+    fn virtual_screen() -> native_sys.platform.RectI = "zshot_plat_virtual_screen"
+    fn cursor_pos() -> native_sys.platform.PointI = "zshot_plat_cursor_pos"
+    fn enum_snap_windows(exclude_hwnd: u64, mut out: [native_sys.platform.SnapWindow]) -> u64 = "zshot_plat_enum_snap_windows"
+    fn focus_window_under(sx: i32, sy: i32, exclude_hwnd: u64) = "zshot_plat_focus_window_under"
+
+    fn autostart_get() -> i32 = "zshot_plat_autostart_get"
+    fn autostart_set(enabled: i32) -> i32 = "zshot_plat_autostart_set"
+    fn get_known_folder(kind: u32, mut out: [u8]) -> u64 = "zshot_plat_get_known_folder"
+    fn shell_open(target_utf8: [u8]) -> i32 = "zshot_plat_shell_open"
+    fn pick_folder(owner_hwnd: u64, initial_utf8: [u8], mut out: [u8]) -> u64 = "zshot_plat_pick_folder"
+    fn pick_save_png(
+        owner_hwnd: u64,
+        initial_dir_utf8: [u8],
+        default_name_utf8: [u8],
+        mut out: [u8],
+    ) -> u64 = "zshot_plat_pick_save_png"
+    fn run_self(args_utf8: [u8], mut out: [u8], mut out_len: u64) -> i32 = "zshot_plat_run_self"
+
+    @c_symbol("zshot_cb_test_ev")
+    fn test_ev_cb_sym() -> std.ffi.CFn<fn(u64, native_sys.platform.PlatEvent) -> ()>
+}
+
+/// Safe convenience wrapper returning a known folder path as UTF-8 `str`.
+pub fn known_folder(kind: u32) -> str needs { native_sys.platform.PlatformSys } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = native_sys.platform.PlatformSys.get_known_folder(kind, mut buf)
+    if n == 0u64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}
+
+/// Safe convenience wrapper reading clipboard UTF-8 text.
+pub fn clipboard_read_text() -> str needs { native_sys.platform.PlatformSys } {
+    let buf: [u8; 65536] = [0u8; 65536]
+    let n = native_sys.platform.PlatformSys.clipboard_get_text(mut buf)
+    if n == 0u64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}
+
+@c_fn("zshot_cb_test_ev")
+pub fn test_ev_cb(ctx_raw: u64, ev: native_sys.platform.PlatEvent) {
+    if ctx_raw == 0u64 { return }
+    provide { std.Unsafe } {
+        let p = std.ffi.MutPtr.from_raw<u64>(ctx_raw)
+        let prev = p.read()
+        p.write(prev + ev.kind.to_u64() * 100u64 + ev.param1)
+    }
+}
+
+test "platform virtual screen, time, memory, folders, and snap windows" {
+    provide { native_sys.platform.PlatformSys } {
+        native_sys.platform.PlatformSys.set_dpi_aware()
+        let vs = native_sys.platform.PlatformSys.virtual_screen()
+        assert vs.w > 0i32 && vs.h > 0i32
+
+        let t0 = native_sys.platform.PlatformSys.qpc_ns()
+        let t1 = native_sys.platform.PlatformSys.qpc_ns()
+        assert t0 > 0u64 && t1 >= t0
+
+        assert native_sys.platform.PlatformSys.working_set_bytes() > 0u64
+        assert native_sys.platform.PlatformSys.private_bytes() > 0u64
+
+        let lt = native_sys.platform.LocalTime {}
+        native_sys.platform.PlatformSys.local_time(mut lt)
+        assert lt.year >= 2024u16 && lt.month >= 1u16 && lt.month <= 12u16
+
+        let local_app = native_sys.platform.known_folder(native_sys.platform.FOLDER_LOCAL_APPDATA)
+        let pics = native_sys.platform.known_folder(native_sys.platform.FOLDER_PICTURES)
+        let exe_dir = native_sys.platform.known_folder(native_sys.platform.FOLDER_EXE_DIR)
+        assert local_app.len() > 2u64 && pics.len() > 2u64 && exe_dir.len() > 2u64
+
+        let wins: [native_sys.platform.SnapWindow; 64] = [native_sys.platform.SnapWindow {}; 64]
+        let wn = native_sys.platform.PlatformSys.enum_snap_windows(0u64, mut wins)
+        assert wn <= 64u64
+    }
+}
+
+test "platform hidden host window, hook lifecycle, and @c_fn event dispatch" {
+    provide { native_sys.platform.PlatformSys } {
+        let host = native_sys.platform.PlatformSys.host_create()
+        assert host != 0u64
+        let hwnd = native_sys.platform.PlatformSys.host_hwnd(host)
+        assert hwnd != 0u64
+
+        let bindings = native_sys.platform.HotkeyBindingsC {
+            region_key: native_sys.platform.HotkeySpec { modifiers: 3u32, vk: 0x41u32 }
+            copy_only: native_sys.platform.HotkeySpec { modifiers: 3u32, vk: 0x57u32 }
+            fullscreen: native_sys.platform.HotkeySpec { modifiers: 0u32, vk: 0x2Cu32 }
+        }
+        let hook_res = native_sys.platform.PlatformSys.hook_install(host, bindings)
+        assert hook_res >= 1i32
+
+        let tray_ok = native_sys.platform.PlatformSys.tray_create(host, "Ctrl+Alt+A", "Ctrl+Alt+W", "PrtSc")
+        assert tray_ok == 1i32
+        native_sys.platform.PlatformSys.tray_update_hints(host, "Ctrl+Alt+Q", "Ctrl+Alt+W", "PrtSc")
+        let slot_addr = native_sys.platform.PlatformSys.test_cb_slot()
+        assert slot_addr != 0u64
+        native_sys.platform.PlatformSys.set_event_cb(host, native_sys.platform.PlatformSys.test_ev_cb_sym(), slot_addr)
+
+        let evs: [native_sys.platform.PlatEvent; 8] = [native_sys.platform.PlatEvent {}; 8]
+        // Post two synthetic WM_APP messages and verify both event queue and @c_fn struct ABI dispatch.
+        assert native_sys.platform.PlatformSys.post_app_msg(host, native_sys.platform.WM_HOTKEY, 2u64, 0i64) == 1i32
+        assert native_sys.platform.PlatformSys.post_app_msg(host, native_sys.platform.WM_SETTINGS, 0u64, 0i64) == 1i32
+        let count = native_sys.platform.PlatformSys.poll_events(host, 10u32, mut evs)
+        assert count == 2u64
+        assert evs[0].kind == native_sys.platform.EV_HOTKEY && evs[0].param1 == 2u64
+        assert evs[1].kind == native_sys.platform.EV_OPEN_SETTINGS
+        // Expected @c_fn accumulation: (EV_HOTKEY=1)*100 + 2 + (EV_OPEN_SETTINGS=5)*100 + 0 = 602
+        let cb_total: u64 = provide { std.Unsafe } {
+            std.ffi.Ptr.from_raw<u64>(slot_addr).read()
+        }
+        assert cb_total == 602u64
+
+        // Verify start_record / stop_record suspend & restore cleanly without leaking hooks
+        assert native_sys.platform.PlatformSys.hook_start_record(host) == 1i32
+        native_sys.platform.PlatformSys.hook_stop_record(host)
+
+        native_sys.platform.PlatformSys.tray_destroy(host)
+        native_sys.platform.PlatformSys.hook_uninstall(host)
+        native_sys.platform.PlatformSys.host_destroy(host)
+    }
+}
+
+test "platform clipboard CF_UNICODETEXT and CF_DIB round-trip" {
+    provide { native_sys.platform.PlatformSys } {
+        // Save any existing user text on clipboard so we restore cleanly.
+        let saved = native_sys.platform.clipboard_read_text()
+
+        let sample = "Zshot Blood 截图测试 123"
+        assert native_sys.platform.PlatformSys.clipboard_set_text(sample) == 1i32
+        let got = native_sys.platform.clipboard_read_text()
+        assert got == sample
+
+        // 2x2 opaque BGRA8 round-trip (bottom-up DIB stored, top-down read back)
+        let px: [u8; 16] = [
+            1u8, 2u8, 3u8, 255u8,   5u8, 6u8, 7u8, 255u8,
+            9u8, 10u8, 11u8, 255u8, 13u8, 14u8, 15u8, 255u8,
+        ]
+        assert native_sys.platform.PlatformSys.clipboard_set_dib(px, 2u32, 2u32, 8u32) == 1i32
+        let out_w: u32 = 0u32
+        let out_h: u32 = 0u32
+        let back: [u8; 16] = [0u8; 16]
+        let n = native_sys.platform.PlatformSys.clipboard_get_dib(mut out_w, mut out_h, mut back)
+        assert n == 16u64 && out_w == 2u32 && out_h == 2u32
+        for i in 0..16u64 {
+            assert back[i] == px[i]
+        }
+
+        // Transparent pixel blends onto white (255, 255, 255, 255)
+        let trans: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        assert native_sys.platform.PlatformSys.clipboard_set_dib(trans, 1u32, 1u32, 4u32) == 1i32
+        let tw: u32 = 0u32
+        let th: u32 = 0u32
+        let tback: [u8; 4] = [0u8; 4]
+        let tn = native_sys.platform.PlatformSys.clipboard_get_dib(mut tw, mut th, mut tback)
+        assert tn == 4u64 && tback[0] == 255u8 && tback[1] == 255u8 && tback[2] == 255u8 && tback[3] == 255u8
+
+        if saved.len() > 0u64 {
+            let _ = native_sys.platform.PlatformSys.clipboard_set_text(saved)
+        }
+    }
+}

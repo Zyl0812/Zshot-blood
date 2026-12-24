@@ -1,0 +1,394 @@
+namespace core.json
+
+/// Result extracted from a GitHub Releases `/releases/latest` payload.
+@derive(Eq, Show)
+pub struct GithubReleaseJson {
+    pub tag_name: str
+    pub html_url: str
+}
+
+/// Validates that `input` is a single well-formed JSON document with no trailing garbage.
+pub fn is_valid_json(input: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(input)
+        c.skip_value()?
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Escapes `s` as a quoted RFC 8259 JSON string literal (including outer quotes).
+pub fn escape_json_str(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+/// Formats compact JSON into 2-space pretty-printed JSON.
+pub fn pretty_format(raw: str) -> str fails { core.error.ZshotError } {
+    try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => fail core.error.ZshotError.json("invalid JSON for pretty-print")
+    }
+}
+
+/// Reads an optional string field from an object cursor; returns `.None` on missing, null, or wrong type.
+pub fn cursor_opt_str(obj: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        let f = obj.get_field(key)?
+        let .Some(c) = f else { return .None }
+        if c.kind()? is .Str {
+            .Some(c.as_str()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Reads an optional bool field from an object cursor; returns `.None` on missing or wrong type.
+pub fn cursor_opt_bool(obj: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        let f = obj.get_field(key)?
+        let .Some(c) = f else { return .None }
+        if c.kind()? is .Bool {
+            .Some(c.as_bool()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Reads an optional u64 field from an object cursor; returns `.None` on missing or wrong type.
+pub fn cursor_opt_u64(obj: std.json.Cursor, key: str) -> Option<u64> {
+    try {
+        let f = obj.get_field(key)?
+        let .Some(c) = f else { return .None }
+        if c.kind()? is .Number {
+            .Some(c.as_u64()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Reads an optional f64 field from an object cursor; returns `.None` on missing or wrong type.
+pub fn cursor_opt_f64(obj: std.json.Cursor, key: str) -> Option<f64> {
+    try {
+        let f = obj.get_field(key)?
+        let .Some(c) = f else { return .None }
+        if c.kind()? is .Number {
+            .Some(c.as_f64()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Reads an optional array-of-strings field from an object cursor (non-string elements are skipped).
+pub fn cursor_opt_str_vec(obj: std.json.Cursor, key: str) -> Option<Vec<str>> {
+    try {
+        let f = obj.get_field(key)?
+        let .Some(c) = f else { return .None }
+        if !(c.kind()? is .Array) {
+            return .None
+        }
+        let arr = c
+        let out: Vec<str> = []
+        loop {
+            let next = arr.next_elem()?
+            let .Some(el) = next else { break }
+            if el.kind()? is .Str {
+                out.push(el.as_str()?)
+            }
+        }
+        .Some(out)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Builds an OpenAI-compatible `/v1/chat/completions` JSON request body.
+pub fn build_openai_chat_request(
+    model: str,
+    system_prompt: str,
+    user_text: str,
+    temperature: f64,
+    stream: bool,
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("model", model)
+        w.field_array("messages") { mut w =>
+            w.object { mut w =>
+                w.field_str("role", "system")
+                w.field_str("content", system_prompt)
+            }
+            w.object { mut w =>
+                w.field_str("role", "user")
+                w.field_str("content", user_text)
+            }
+        }
+        w.field_f64("temperature", temperature)
+        if stream {
+            w.field_bool("stream", true)
+        }
+    }
+    w.finish()
+}
+
+/// Extracts `choices[0].message.content`, falling back to `choices[0].delta.content`
+/// and Responses-API `output_text`. Returns `.None` for HTML error pages, malformed JSON,
+/// or whitespace-only content (matching Rust `translate::message_content`).
+pub fn extract_openai_content(json: str) -> Option<str> {
+    let raw = extract_openai_content_raw(json)
+    let .Some(text) = raw else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+/// Un-trimmed variant used to assemble streaming `delta.content` chunks without eating spaces.
+pub fn extract_openai_content_raw(json: str) -> Option<str> {
+    let lead = json.trim_start()
+    if lead.is_empty() || lead.starts_with("<") {
+        return .None
+    }
+    try {
+        let root = std.json.Cursor.new(lead)
+        if !(root.kind()? is .Object) {
+            return .None
+        }
+        if root.get_field("choices")? is .Some(choices) {
+            if choices.kind()? is .Array {
+                let first_opt: Option<std.json.Cursor> = try { .Some(choices.index(0u64)?) } catch { std.json.Bad { .. } => .None }
+                if first_opt is .Some(first) {
+                    if first.kind()? is .Object {
+                        if first.get_field("message")? is .Some(msg) {
+                            if core.json.cursor_opt_str(msg, "content") is .Some(s) {
+                                return .Some(s)
+                            }
+                        }
+                        if first.get_field("delta")? is .Some(delta) {
+                            if core.json.cursor_opt_str(delta, "content") is .Some(s) {
+                                return .Some(s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        core.json.cursor_opt_str(root, "output_text")
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Parses an OpenAI SSE streaming body (`data: {...}\n\n...data: [DONE]`), concatenating
+/// all `delta.content` / `message.content` pieces. Falls back to `extract_openai_content`
+/// if the body is a regular non-streaming JSON response.
+pub fn extract_openai_sse_or_json(body: str) -> Option<str> {
+    if core.json.extract_openai_content(body) is .Some(direct) {
+        return .Some(direct)
+    }
+    let acc = std.bytes.Bytes.new()
+    let saw_data = false
+    let lines = body.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if !line.starts_with("data:") {
+            continue
+        }
+        let payload = line[5u64..line.len()].trim()
+        if payload.is_empty() || payload == "[DONE]" {
+            continue
+        }
+        saw_data = true
+        if core.json.extract_openai_content_raw(payload) is .Some(chunk) {
+            acc.push_str(chunk)
+        }
+    }
+    if !saw_data {
+        return .None
+    }
+    let joined = acc.to_str() ?? ""
+    let trimmed = joined.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values, appending `"…"` if truncated.
+priv fn cap_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let cut_byte: u64 = 0
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        if count == max_chars {
+            let prefix = s[0u64..cut_byte]
+            return "$prefix…"
+        }
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        count += 1u64
+        cut_byte = pos
+    }
+    s.clone()
+}
+
+/// Extracts a provider error message from `/error/message`, string `error`, `message`,
+/// or `detail`, trimmed and capped at 160 Unicode chars (matching Rust `translate::api_error_message`).
+pub fn extract_api_error_message(json: str) -> Option<str> {
+    let lead = json.trim_start()
+    if lead.is_empty() || lead.starts_with("<") {
+        return .None
+    }
+    let raw = try {
+        let root = std.json.Cursor.new(lead)
+        if !(root.kind()? is .Object) {
+            return .None
+        }
+        let found: Option<str> = .None
+        if root.get_field("error")? is .Some(err_val) {
+            let k = err_val.kind()?
+            if k is .Object {
+                found = core.json.cursor_opt_str(err_val, "message")
+            } else if k is .Str {
+                found = .Some(err_val.as_str()?)
+            }
+        }
+        if found.is_none() {
+            found = core.json.cursor_opt_str(root, "message")
+        }
+        if found.is_none() {
+            found = core.json.cursor_opt_str(root, "detail")
+        }
+        found
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(text) = raw else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some(cap_chars(trimmed, 160u64))
+}
+
+/// Extracts `tag_name` and `html_url` from a GitHub Releases `/releases/latest` JSON body.
+pub fn extract_github_release(json: str) -> core.json.GithubReleaseJson fails { core.error.ZshotError } {
+    let root_opt: Option<std.json.Cursor> = try {
+        let c = std.json.Cursor.new(json)
+        if c.kind()? is .Object {
+            .Some(c)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(root) = root_opt else {
+        fail core.error.ZshotError.json("发布信息不是有效的 JSON")
+    }
+    let tag = core.json.cursor_opt_str(root, "tag_name") ?? ""
+    let url = core.json.cursor_opt_str(root, "html_url") ?? ""
+    if tag.is_empty() || url.is_empty() {
+        fail core.error.ZshotError.json("发布信息缺少 tag_name 或 html_url")
+    }
+    core.json.GithubReleaseJson {
+        tag_name: tag,
+        html_url: url,
+    }
+}
+
+test "json validation and escaping" {
+    assert core.json.is_valid_json("{\"ok\":true}")
+    assert !core.json.is_valid_json("{bad")
+    assert !core.json.is_valid_json("{\"a\":1} trailing")
+    assert core.json.escape_json_str("a\"b\nc") == "\"a\\\"b\\nc\""
+}
+
+test "openai request and response extraction" {
+    let req = core.json.build_openai_chat_request("gpt-4o-mini", "sys", "Hello", 0.2, false)
+    assert core.json.is_valid_json(req)
+    assert req.contains("\"model\":\"gpt-4o-mini\"")
+    assert req.contains("\"content\":\"Hello\"")
+
+    let standard = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"  你好世界  \"}}]}"
+    assert core.json.extract_openai_content(standard) == .Some("你好世界")
+
+    let delta = "{\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}"
+    assert core.json.extract_openai_content(delta) == .Some("partial")
+
+    let resp_api = "{\"output_text\":\"responses api\"}"
+    assert core.json.extract_openai_content(resp_api) == .Some("responses api")
+
+    // Streaming SSE accumulation preserves interior spaces
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"world!\"}}]}\n\ndata: [DONE]\n"
+    assert core.json.extract_openai_sse_or_json(sse) == .Some("Hello world!")
+    assert core.json.extract_openai_sse_or_json(standard) == .Some("你好世界")
+}
+
+test "openai malformed bodies yield none" {
+    let bads: Vec<str> = [
+        "",
+        "<html><body>502 Bad Gateway</body></html>",
+        "{",
+        "{\"choices\":[]}",
+        "{\"choices\":[{\"message\":{}}]}",
+        "{\"choices\":[{\"message\":{\"content\":\"   \"}}]}",
+        "{\"error\":{\"message\":\"bad key\"}}",
+    ]
+    for i in 0u64..bads.len() {
+        assert core.json.extract_openai_content(bads[i]).is_none()
+    }
+}
+
+test "provider error extraction and 160 char cap" {
+    assert core.json.extract_api_error_message("{\"error\":{\"message\":\"Incorrect API key\"}}") == .Some("Incorrect API key")
+    assert core.json.extract_api_error_message("{\"error\":\"model not found\"}") == .Some("model not found")
+    assert core.json.extract_api_error_message("{\"detail\":\"nope\"}") == .Some("nope")
+    assert core.json.extract_api_error_message("<html>").is_none()
+
+    let long_x = std.text.repeat("x", 500u64)
+    let long_json = "{\"message\":\"$long_x\"}"
+    let .Some(capped) = core.json.extract_api_error_message(long_json) else { assert false; return }
+    assert std.text.char_count(capped) == 161u64
+    assert capped.ends_with("…")
+
+    // Multi-byte UTF-8 CJK truncation stays on valid UTF-8 scalar boundary
+    let long_zh = std.text.repeat("错", 200u64)
+    let .Some(capped_zh) = core.json.extract_api_error_message("{\"error\":\"$long_zh\"}") else { assert false; return }
+    assert std.text.char_count(capped_zh) == 161u64
+    assert capped_zh.ends_with("…")
+}
+
+test "github release extraction" {
+    let body = "{\"tag_name\":\"v0.4.0\",\"html_url\":\"https://github.com/Zyl0812/Zshot/releases/tag/v0.4.0\"}"
+    let rel = core.json.extract_github_release(body)?
+    assert rel.tag_name == "v0.4.0"
+    assert rel.html_url == "https://github.com/Zyl0812/Zshot/releases/tag/v0.4.0"
+
+    let bad = try {
+        let _ = core.json.extract_github_release("{\"tag_name\":\"v0.4.0\"}")?
+        false
+    } catch {
+        core.error.ZshotError { .. } => true
+    }
+    assert bad
+}

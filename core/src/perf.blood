@@ -1,0 +1,234 @@
+namespace core.perf
+
+/// Fixed T0..T7 nanosecond timestamps for low-overhead hot-path tracing.
+@derive(Copy, Eq, Show)
+pub struct PerfMarks {
+    pub t0_ns: u64 = 0
+    pub t1_ns: u64 = 0
+    pub t2_ns: u64 = 0
+    pub t3_ns: u64 = 0
+    pub t4_ns: u64 = 0
+    pub t5_ns: u64 = 0
+    pub t6_ns: u64 = 0
+    pub t7_ns: u64 = 0
+}
+
+/// Named mark relative to session start (`t0_ns`), matching Rust `perf::PerfSession`.
+@derive(Eq, Show)
+pub struct MarkEntry {
+    pub name: str
+    pub elapsed_ms: u64
+}
+
+/// Session collecting ordered timestamp marks for `perf.log` and `--bench-overlay`.
+pub struct PerfSession {
+    pub t0_ns: u64 = 0
+    pub marks: Vec<core.perf.MarkEntry> = []
+}
+
+/// Summary percentiles produced for `perf-summary.json`.
+@derive(Copy, Eq, Show)
+pub struct Percentiles {
+    pub n: u64 = 0
+    pub p50: u64 = 0
+    pub p95: u64 = 0
+    pub p99: u64 = 0
+}
+
+pub fn duration_ms(start_ns: u64, end_ns: u64) -> f64 {
+    if end_ns <= start_ns { return 0.0 }
+    (end_ns - start_ns).to_f64() / 1_000_000.0
+}
+
+pub fn duration_ms_u64(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { return 0u64 }
+    (end_ns - start_ns) / 1_000_000u64
+}
+
+pub fn PerfMarks.t2_to_t7_ms(m: core.perf.PerfMarks) -> f64 {
+    core.perf.duration_ms(m.t2_ns, m.t7_ns)
+}
+
+pub fn PerfMarks.t0_to_t1_ms(m: core.perf.PerfMarks) -> f64 {
+    core.perf.duration_ms(m.t0_ns, m.t1_ns)
+}
+
+pub fn PerfSession.start(now_ns: u64) -> core.perf.PerfSession {
+    core.perf.PerfSession { t0_ns: now_ns, marks: [] }
+}
+
+pub fn PerfSession.mark(mut s: core.perf.PerfSession, name: str, now_ns: u64) {
+    let ms = core.perf.duration_ms_u64(s.t0_ns, now_ns)
+    s.marks.push(core.perf.MarkEntry { name: name.clone(), elapsed_ms: ms })
+}
+
+pub fn PerfSession.mark_ms(s: core.perf.PerfSession, name: str) -> Option<u64> {
+    let n = s.marks.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.marks[i].name == name {
+            return .Some(s.marks[i].elapsed_ms)
+        }
+    }
+    .None
+}
+
+pub fn PerfSession.has_mark(s: core.perf.PerfSession, name: str) -> bool {
+    s.mark_ms(name).is_some()
+}
+
+/// Elapsed ms from mark `from` to mark `to` (saturating at 0).
+pub fn PerfSession.delta_ms(s: core.perf.PerfSession, from: str, to: str) -> Option<u64> {
+    let .Some(a) = s.mark_ms(from) else { return .None }
+    let .Some(b) = s.mark_ms(to) else { return .None }
+    if b >= a { .Some(b - a) } else { .Some(0u64) }
+}
+
+/// Formats one `perf.log` line: `t=<epoch_secs> T0=0ms T1=12ms ...`.
+pub fn PerfSession.format_log_line(s: core.perf.PerfSession, epoch_secs: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("t=")
+    b.push_u64(epoch_secs)
+    for i in 0u64..s.marks.len() {
+        b.push_byte(32u8)
+        b.push_str(s.marks[i].name)
+        b.push_byte(61u8)
+        b.push_u64(s.marks[i].elapsed_ms)
+        b.push_str("ms")
+    }
+    b.to_str() ?? ""
+}
+
+/// Nearest-rank percentile on a pre-sorted ascending slice (`p` in `0.0..=100.0`, empty -> 0),
+/// exact parity with Rust `perf::percentile`.
+pub fn percentile(sorted: [u64], p: f64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let pc = if p < 0.0 { 0.0 } else if p > 100.0 { 100.0 } else { p }
+    if pc <= 0.0 {
+        return sorted[0u64]
+    }
+    let rank = std.f64.ceil((pc / 100.0) * n.to_f64()).to_u64()
+    let idx = if rank == 0u64 { 0u64 } else if rank - 1u64 >= n { n - 1u64 } else { rank - 1u64 }
+    sorted[idx]
+}
+
+/// Sorts a copy of `samples` and computes `{ n, p50, p95, p99 }`.
+pub fn compute_percentiles(samples: [u64]) -> core.perf.Percentiles {
+    let n = samples.len()
+    if n == 0u64 {
+        return core.perf.Percentiles {}
+    }
+    let copy: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        copy.push(samples[i])
+    }
+    copy.sort()
+    let view = copy.view_of()
+    core.perf.Percentiles {
+        n,
+        p50: core.perf.percentile(view, 50.0),
+        p95: core.perf.percentile(view, 95.0),
+        p99: core.perf.percentile(view, 99.0),
+    }
+}
+
+/// Formats `perf-summary.json` matching Rust `perf::write_perf_summary`.
+pub fn format_perf_summary_json(mode: str, samples: [u64]) -> str {
+    let stats = core.perf.compute_percentiles(samples)
+    let mode_esc = core.json.escape_json_str(mode)
+    "{\n  \"mode\": $mode_esc,\n  \"n\": ${stats.n},\n  \"t2_t7_ms\": { \"p50\": ${stats.p50}, \"p95\": ${stats.p95}, \"p99\": ${stats.p99} }\n}\n"
+}
+
+/// Formats one `app.log` / `crash.log` line: `t=<epoch_secs> <msg>`.
+pub fn format_log_line(epoch_secs: u64, msg: str) -> str {
+    "t=$epoch_secs $msg"
+}
+
+/// Returns `%LOCALAPPDATA%\Zshot\logs`.
+pub fn log_dir() -> str needs { std.sys.Env } fails { core.error.ZshotError } {
+    let base = core.config.data_dir()?
+    core.config.join_win_path(base, "logs")
+}
+
+/// Appends one line (with `\n`) to `%LOCALAPPDATA%\Zshot\logs\<file>`. Never fails loudly.
+pub fn append_log_file(file_name: str, line: str) needs { std.sys.Env, std.sys.Fs } {
+    let _ = try {
+        let dir = core.perf.log_dir()?
+        std.sys.Fs.make_dir_all(dir)?
+        let path = core.config.join_win_path(dir, file_name)
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let payload = "$line\n"
+        std.sys.Fs.write_all(fd, payload)?
+        true
+    } catch {
+        core.error.ZshotError { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Writes `perf-summary.json` into `%LOCALAPPDATA%\Zshot\logs\perf-summary.json`.
+pub fn write_perf_summary(mode: str, samples: [u64]) -> str needs { std.sys.Env, std.sys.Fs } fails { core.error.ZshotError } {
+    let dir = core.perf.log_dir()?
+    let path = core.config.join_win_path(dir, "perf-summary.json")
+    let body = core.perf.format_perf_summary_json(mode, samples)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, body)?
+    } catch {
+        std.sys.IoError { .. } => fail core.error.ZshotError.io("failed to write perf-summary.json")
+    }
+    path
+}
+
+test "perf duration, session marks, and log format" {
+    assert core.perf.duration_ms(1_000_000u64, 3_500_000u64) == 2.5
+    assert core.perf.duration_ms(5_000_000u64, 1_000_000u64) == 0.0
+
+    let sess = core.perf.PerfSession.start(10_000_000u64)
+    sess.mark("T2", 10_000_000u64)
+    sess.mark("T3", 13_000_000u64)
+    sess.mark("T7", 17_000_000u64)
+    assert sess.has_mark("T7")
+    assert !sess.has_mark("T9")
+    assert sess.delta_ms("T2", "T7") == .Some(7u64)
+    assert sess.format_log_line(12345u64) == "t=12345 T2=0ms T3=3ms T7=7ms"
+    assert core.perf.format_log_line(12345u64, "capture ok") == "t=12345 capture ok"
+}
+
+test "percentile parity with rust perf.rs" {
+    let empty: Vec<u64> = []
+    assert core.perf.percentile(empty.view_of(), 50.0) == 0u64
+
+    let v: Vec<u64> = Vec.with_capacity(20u64)
+    for i in 1u64..=20u64 {
+        v.push(i)
+    }
+    assert core.perf.percentile(v.view_of(), 50.0) == 10u64
+    assert core.perf.percentile(v.view_of(), 95.0) >= 19u64
+    assert core.perf.percentile(v.view_of(), 99.0) == 20u64
+
+    let unsorted: [u64; 5] = [30u64, 10u64, 50u64, 20u64, 40u64]
+    let summary = core.perf.format_perf_summary_json("warm", unsorted)
+    assert core.json.is_valid_json(summary)
+    assert summary.contains("\"mode\": \"warm\"")
+    assert summary.contains("\"n\": 5")
+    assert summary.contains("\"p50\": 30")
+}
+
+test "write_perf_summary and append_log_file in memory fs" {
+    provide { std.sys.SystemEnv, std.sys.MemFs } {
+        let samples: [u64; 3] = [12u64, 8u64, 15u64]
+        let path = core.perf.write_perf_summary("warm", samples)?
+        let body = std.sys.Fs.read_text(path)?
+        assert core.json.is_valid_json(body)
+        assert body.contains("\"p50\": 12")
+        core.perf.append_log_file("app.log", core.perf.format_log_line(99u64, "ok"))
+        let app_log = std.sys.Fs.read_text(core.config.join_win_path(core.perf.log_dir()?, "app.log"))?
+        assert app_log == "t=99 ok\n"
+    }
+}

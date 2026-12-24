@@ -1,0 +1,1398 @@
+namespace app.cli
+
+/// Dispatches CLI subcommands matching Rust `crates/zshot/src/app.rs` + `--ocr-check` / `--version`.
+/// Returns `.Some(exit_code)` when a CLI subcommand executed, or `.None` to enter resident tray mode.
+pub fn try_dispatch_cli(args: Vec<str>) -> Option<u8> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    native_ai.ort.OrtSys,
+    std.tasks.Tasks,
+} {
+    if args.len() == 0u64 {
+        return .None
+    }
+    let cmd = args[0u64]
+    if cmd == "--version" || cmd == "-V" {
+        out_line("zshot-blood ${ai.update.APP_VERSION}")
+        return .Some(0u8)
+    }
+    if cmd == "--help" || cmd == "-h" {
+        print_help()
+        return .Some(0u8)
+    }
+    if cmd == "--self-test" {
+        return .Some(cmd_self_test())
+    }
+    if cmd == "--once-capture" {
+        return .Some(cmd_once_capture(args))
+    }
+    if cmd == "--bench-once" {
+        return .Some(cmd_bench_once(args))
+    }
+    if cmd == "--bench-overlay" {
+        return .Some(cmd_bench_overlay(args))
+    }
+    if cmd == "--stress-overlay" {
+        return .Some(cmd_stress_overlay(args))
+    }
+    if cmd == "--ocr-check" {
+        return .Some(cmd_ocr_check(args))
+    }
+    .None
+}
+
+priv fn out_line(msg: str) needs { app.AppGui } {
+    let _ = app.AppGui.write_stdout("$msg\n")
+}
+
+priv fn err_line(msg: str) needs { app.AppGui } {
+    let _ = app.AppGui.write_stderr("$msg\n")
+}
+
+priv fn print_help() needs { app.AppGui } {
+    out_line("Zshot (Blood ${ai.update.APP_VERSION}) — native Windows 10/11 screenshot tool")
+    out_line("Usage:")
+    out_line("  Zshot.exe                                  Start resident system-tray app")
+    out_line("  Zshot.exe --self-test                      Verify mutex, hook, tray, capture, render, ORT")
+    out_line("  Zshot.exe --once-capture [path] [--copy]   Capture desktop to PNG (default save dir if omitted)")
+    out_line("  Zshot.exe --bench-once [--n N] [--overlay] Benchmark capture+PNG (or single cold overlay sample)")
+    out_line("  Zshot.exe --bench-overlay --mode first|warm --n N")
+    out_line("  Zshot.exe --stress-overlay [N]             Run N overlay open/present/hide cycles & report RAM")
+    out_line("  Zshot.exe --ocr-check <png|bmp> [--fast]   Run PP-OCRv6 Small (or --fast Tiny) on an image")
+    out_line("  Zshot.exe --version                        Print version")
+}
+
+priv fn wall_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0i64 { (ts.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+}
+
+priv fn arg_value(args: [str], flag: str) -> Option<str> {
+    let n = args.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_u64_positive(s: str, fallback: u64) -> u64 {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return fallback }
+    let v = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => return fallback
+        std.Overflow { .. } => return fallback
+    }
+    if v == 0u64 { fallback } else { v }
+}
+
+priv fn pad2(v: u64) -> str {
+    let d1 = ((v / 10u64) % 10u64).to_u8() + 48u8
+    let d2 = (v % 10u64).to_u8() + 48u8
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(d1)
+    b.push_byte(d2)
+    b.to_str() ?? "00"
+}
+
+priv fn pad3(v: u64) -> str {
+    let d1 = ((v / 100u64) % 10u64).to_u8() + 48u8
+    let d2 = ((v / 10u64) % 10u64).to_u8() + 48u8
+    let d3 = (v % 10u64).to_u8() + 48u8
+    let b = std.bytes.Bytes.with_capacity(3u64)
+    b.push_byte(d1)
+    b.push_byte(d2)
+    b.push_byte(d3)
+    b.to_str() ?? "000"
+}
+
+/// Formats nanosecond duration as `"<whole>.<mmm>"` milliseconds (3 decimal places).
+priv fn fmt_ns_ms(ns: u64) -> str {
+    let us = ns / 1000u64
+    let whole = us / 1000u64
+    let frac = us % 1000u64
+    "${whole}.${pad3(frac)}"
+}
+
+/// Formats delta `(end - start)` in ns as `"<whole>.<mmm>"` ms.
+priv fn fmt_delta_ms(start_ns: u64, end_ns: u64) -> str {
+    let d = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+    fmt_ns_ms(d)
+}
+
+/// Formats byte count as MiB with 2 decimals (e.g. `"24.65"`).
+priv fn fmt_mib(bytes: u64) -> str {
+    let hundredths = (bytes * 100u64) / (1024u64 * 1024u64)
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    "${whole}.${pad2(frac)}"
+}
+
+/// Rounds nanosecond duration to nearest integer ms (matching `core.perf.duration_ms_u64` / Rust `.as_millis()`).
+priv fn delta_ms_u64(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { return 0u64 }
+    (end_ns - start_ns) / 1_000_000u64
+}
+
+priv fn delta_us_u64(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { return 0u64 }
+    (end_ns - start_ns) / 1000u64
+}
+
+/// Extracts parent directory of a Windows/POSIX path (empty if bare filename or drive root).
+priv fn parent_dir(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let c = path.byte(i)
+        if c == 92u8 || c == 47u8 { // '\' or '/'
+            if i == 0u64 { return "" }
+            if i == 2u64 && path.byte(1u64) == 58u8 { // "C:\"
+                return ""
+            }
+            let sub: view str = path[0u64..i]
+            return sub.to_owned()
+        }
+    }
+    ""
+}
+
+priv fn bindings_to_c(b: core.hotkey.HotkeyBindings) -> native_sys.platform.HotkeyBindingsC {
+    native_sys.platform.HotkeyBindingsC {
+        region_key: native_sys.platform.HotkeySpec { modifiers: b.region_key.modifiers, vk: b.region_key.vk }
+        copy_only: native_sys.platform.HotkeySpec { modifiers: b.copy_only.modifiers, vk: b.copy_only.vk }
+        fullscreen: native_sys.platform.HotkeySpec { modifiers: b.fullscreen.modifiers, vk: b.fullscreen.vk }
+    }
+}
+
+/// Builds a realistic interactive full-overlay frame (4-rect dim, selection border,
+/// 8 resize handles, shadow + 16-icon floating toolbar, mono coord pill, 15x15 GPU magnifier)
+/// so overlay benchmarks exercise the genuine D2D1 + DWrite + DirectComposition pipeline.
+priv fn build_bench_overlay_frame(mut dl: native_render.DrawList, vw: i32, vh: i32, phase: f32) {
+    dl.clear()
+    let w = if vw > 320i32 { vw.to_f32() } else { 1920.0 }
+    let h = if vh > 240i32 { vh.to_f32() } else { 1080.0 }
+    let sx = w * 0.22
+    let sy = h * 0.20
+    let sw = w * 0.50
+    let sh = h * 0.48
+
+    // Dim exterior + crisp selection outline + marching ants preview
+    dl.dim_except(sx, sy, sw, sh, 0x8000_0000u32)
+    dl.stroke_rect(sx, sy, sw, sh, 0.0, 2.0, 0xFF54_8CFFu32)
+    dl.marching_ants(sx, sy, sw, sh, phase, 1.0, 0xFFFFFFFFu32)
+
+    // 8 resize handles
+    let hs = 7.0
+    let half = hs * 0.5
+    let hx: [f32; 8] = [sx, sx + sw * 0.5, sx + sw, sx + sw, sx + sw, sx + sw * 0.5, sx, sx]
+    let hy: [f32; 8] = [sy, sy, sy, sy + sh * 0.5, sy + sh, sy + sh, sy + sh, sy + sh * 0.5]
+    for i in 0u64..8u64 {
+        dl.fill_rect(hx[i] - half, hy[i] - half, hs, hs, 1.0, 0xFFFFFFFFu32)
+        dl.stroke_rect(hx[i] - half, hy[i] - half, hs, hs, 1.0, 1.0, 0xFF54_8CFFu32)
+    }
+
+    // Dimension badge above selection
+    let pill_y = if sy >= 30.0 { sy - 28.0 } else { sy + 8.0 }
+    dl.fill_rect(sx, pill_y, 118.0, 22.0, 4.0, 0xCC18_1A1Fu32)
+    dl.text(
+        sx + 8.0,
+        pill_y + 2.0,
+        102.0,
+        18.0,
+        "${sw.to_i32()} × ${sh.to_i32()}",
+        12.0,
+        0xFFFFFFFFu32,
+        native_render.TEXT_MONO | native_render.TEXT_VALIGN_CENTER,
+    )
+
+    // Floating toolbar (shadow + rounded light surface + 16 vector icons)
+    let tb_w = 576.0
+    let tb_h = 40.0
+    let tb_x = sx + sw - tb_w
+    let tb_y = if sy + sh + 8.0 + tb_h <= h { sy + sh + 8.0 } else { sy + sh - tb_h - 8.0 }
+    dl.shadow_rect(tb_x, tb_y, tb_w, tb_h, 8.0, 10.0, 3.0, 0x3300_0000u32)
+    dl.fill_rect(tb_x, tb_y, tb_w, tb_h, 8.0, 0xF5FF_FFFFu32)
+    dl.stroke_rect(tb_x, tb_y, tb_w, tb_h, 8.0, 1.0, 0x2200_0000u32)
+    for icon_idx in 0u32..16u32 {
+        let ix = tb_x + 12.0 + icon_idx.to_f32() * 35.0
+        let col = if icon_idx == native_render.ICON_COMPLETE { 0xFF22_C55Eu32 } else { 0xFF1C_1D21u32 }
+        dl.icon(ix, tb_y + 10.0, 20.0, 20.0, icon_idx, col)
+    }
+
+    // Live 15x15 GPU magnifier near bottom-right corner of selection
+    let mag_x = if sx + sw + 16.0 + 144.0 <= w { sx + sw + 16.0 } else { sx + 16.0 }
+    let mag_y = sy + 16.0
+    dl.magnifier(mag_x, mag_y, 144.0, 144.0, sx + sw, sy + sh, 15.0, true)
+}
+
+/// Waits on the Win32 message loop for `UI_EV_READY_SENTINEL` (`WM_APP+32`), returning true when observed.
+priv fn wait_for_ready_sentinel(ren: u64, mut evs: Vec<native_render.UiEvent>, max_wait_ms: u64) -> bool needs {
+    native_render.RenderSys,
+    native_sys.platform.PlatformSys,
+} {
+    let start_ns = native_sys.platform.PlatformSys.qpc_ns()
+    let limit_ns = max_wait_ms * 1_000_000u64
+    while true {
+        let n = native_render.RenderSys.poll_events(ren, 20u32, mut evs)
+        for i in 0u64..n {
+            if evs[i].kind == native_render.UI_EV_READY_SENTINEL {
+                return true
+            }
+        }
+        let now_ns = native_sys.platform.PlatformSys.qpc_ns()
+        if now_ns >= start_ns && (now_ns - start_ns) >= limit_ns {
+            return false
+        }
+    }
+    false
+}
+
+/// Parses `bench-sample t2_t7_ms=<N>` (and optional `bench-detail ...`) from child stdout.
+@derive(Copy)
+priv struct ParsedBenchSample {
+    t2_t7_ms: u64 = 0
+    t2_t7_us: u64 = 0
+    t2_t3_us: u64 = 0
+    t3_t5_us: u64 = 0
+    t5_t6_us: u64 = 0
+    t6_t7_us: u64 = 0
+    found: bool = false
+}
+
+priv fn extract_kv_u64(line: str, key: str) -> Option<u64> {
+    let parts = line.split(" ")
+    for i in 0u64..parts.len() {
+        let tok = parts[i].trim()
+        if tok.starts_with(key) {
+            let val_s = tok[key.len()..tok.len()]
+            let v = try {
+                std.num.parse_u64(val_s)?
+            } catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn parse_bench_sample_stdout(stdout: str) -> ParsedBenchSample {
+    let out = ParsedBenchSample {}
+    let lines = stdout.split("\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("bench-sample ") {
+            if extract_kv_u64(line, "t2_t7_ms=") is .Some(ms) {
+                out.t2_t7_ms = ms
+                out.found = true
+            }
+        } else if line.starts_with("bench-detail ") {
+            if extract_kv_u64(line, "t2_t7_us=") is .Some(v) { out.t2_t7_us = v }
+            if extract_kv_u64(line, "t2_t3_us=") is .Some(v) { out.t2_t3_us = v }
+            if extract_kv_u64(line, "t3_t5_us=") is .Some(v) { out.t3_t5_us = v }
+            if extract_kv_u64(line, "t5_t6_us=") is .Some(v) { out.t5_t6_us = v }
+            if extract_kv_u64(line, "t6_t7_us=") is .Some(v) { out.t6_t7_us = v }
+        }
+    }
+    out
+}
+
+/// 1. `--self-test`: SingleInstance check + host/hook/tray/capture/render/ORT boot smoke.
+priv fn cmd_self_test() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    native_ai.ort.OrtSys,
+} {
+    let t0 = native_sys.platform.PlatformSys.qpc_ns()
+    let perf = core.perf.PerfSession.start(t0)
+    perf.mark("T0", t0)
+
+    let inst = native_sys.platform.PlatformSys.single_instance_acquire()
+    if inst == 0u64 {
+        err_line("already running")
+        return 1u8
+    }
+
+    let settings = core.config.load_settings()
+    let bindings = core.hotkey.HotkeyBindings.from_settings(settings.hotkeys)
+    let bindings_c = bindings_to_c(bindings)
+
+    let host = native_sys.platform.PlatformSys.host_create()
+    let hook_ok = if host != 0u64 {
+        native_sys.platform.PlatformSys.hook_install(host, bindings_c) >= 1i32
+    } else {
+        false
+    }
+    let tray_ok = if host != 0u64 {
+        native_sys.platform.PlatformSys.tray_create(
+            host,
+            settings.hotkeys.region_key,
+            settings.hotkeys.copy_only,
+            settings.hotkeys.fullscreen,
+        ) == 1i32
+    } else {
+        false
+    }
+
+    let cap = native_sys.capture.CaptureSys.init()
+    let ren = if cap != 0u64 {
+        native_render.RenderSys.init(native_sys.capture.CaptureSys.d3d11_device(cap))
+    } else {
+        0u64
+    }
+    let ort = native_ai.ort.OrtSys.init("")
+    let ort_avail = if ort != 0u64 { native_ai.ort.OrtSys.is_available(ort) } else { 0i32 }
+
+    let t1 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T1", t1)
+    core.perf.append_log_file("perf.log", perf.format_log_line(wall_epoch_secs()))
+
+    out_line("zshot-ready hook=$hook_ok tray=$tray_ok ort=$ort_avail cap=${cap != 0u64} render=${ren != 0u64} t0_t1_ms=${fmt_delta_ms(t0, t1)}")
+
+    if ort != 0u64 { native_ai.ort.OrtSys.shutdown(ort) }
+    if ren != 0u64 { native_render.RenderSys.shutdown(ren) }
+    if cap != 0u64 { native_sys.capture.CaptureSys.shutdown(cap) }
+    if host != 0u64 {
+        native_sys.platform.PlatformSys.tray_destroy(host)
+        native_sys.platform.PlatformSys.hook_uninstall(host)
+        native_sys.platform.PlatformSys.host_destroy(host)
+    }
+    native_sys.platform.PlatformSys.single_instance_release(inst)
+
+    if host != 0u64 && cap != 0u64 && ren != 0u64 { 0u8 } else { 1u8 }
+}
+
+/// Resolves output PNG path for `--once-capture [path] [--copy]`.
+priv fn resolve_once_capture_path(args: [str]) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    native_sys.platform.PlatformSys,
+} {
+    for i in 1u64..args.len() {
+        let a = args[i]
+        if !a.starts_with("-") && !a.is_empty() {
+            return a.clone()
+        }
+    }
+    let settings = core.config.load_settings()
+    let pics = native_sys.platform.known_folder(native_sys.platform.FOLDER_PICTURES)
+    if pics.is_empty() {
+        return "shot.png"
+    }
+    let dir = core.config.resolve_save_dir(settings, pics)
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let lt = native_sys.platform.LocalTime {}
+    native_sys.platform.PlatformSys.local_time(mut lt)
+    let stem = core.config.format_screenshot_stem(
+        lt.year.to_u32(),
+        lt.month.to_u32(),
+        lt.day.to_u32(),
+        lt.hour.to_u32(),
+        lt.minute.to_u32(),
+        lt.second.to_u32(),
+    )
+    core.config.unique_png_path(dir, stem)
+}
+
+/// 2. `--once-capture [path] [--copy]`: captures desktop, encodes parallel PNG, writes file, logs T0..T5.
+priv fn cmd_once_capture(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    std.tasks.Tasks,
+} {
+    let t0 = native_sys.platform.PlatformSys.qpc_ns()
+    let perf = core.perf.PerfSession.start(t0)
+    perf.mark("T0", t0)
+
+    let copy_clip = has_flag(args.view_of(), "--copy")
+    let out_path = resolve_once_capture_path(args.view_of())
+
+    let cap = native_sys.capture.CaptureSys.init()
+    if cap == 0u64 {
+        err_line("once-capture: failed to initialize capture context")
+        return 1u8
+    }
+    let t1 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T1", t1)
+
+    let t2 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T2", t2)
+    let info = native_sys.capture.FrameInfo {}
+    let ok = native_sys.capture.CaptureSys.capture(cap, 0u64, mut info)
+    if ok != 1i32 || info.frame_handle == 0u64 || info.width == 0u32 || info.height == 0u32 {
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("once-capture: desktop capture failed")
+        return 1u8
+    }
+    let t3 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T3", t3)
+
+    let need = info.width.to_u64() * info.height.to_u64() * 4u64
+    let bgra = std.Vec.zeroed_u8(need)
+    let got = native_sys.capture.CaptureSys.read_bgra_full(cap, info.frame_handle, mut bgra)
+    native_sys.capture.CaptureSys.release_frame(info.frame_handle)
+    if got != need {
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("once-capture: GPU readback failed (got=$got need=$need)")
+        return 1u8
+    }
+    let t4 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T4", t4)
+
+    if copy_clip {
+        let _ = native_sys.platform.PlatformSys.clipboard_set_dib(
+            bgra.view_of(),
+            info.width,
+            info.height,
+            info.width * 4u32,
+        )
+    }
+
+    let png = try {
+        core.png_codec.encode_bgra_png_par(bgra.view_of(), info.width, info.height, info.width * 4u32, true)?
+    } catch {
+        core.error.ZshotError { msg, .. } => {
+            native_sys.capture.CaptureSys.shutdown(cap)
+            err_line("once-capture: PNG encode failed: $msg")
+            return 1u8
+        }
+    }
+    let t_png = native_sys.platform.PlatformSys.qpc_ns()
+
+    let parent = parent_dir(out_path)
+    if !parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let png_len = png.len()
+    let wrote_ok = try {
+        std.sys.Fs.write(out_path, png)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let t5 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T5", t5)
+
+    native_sys.capture.CaptureSys.shutdown(cap)
+    if !wrote_ok {
+        err_line("once-capture: failed to write $out_path")
+        return 1u8
+    }
+    core.perf.append_log_file("perf.log", perf.format_log_line(wall_epoch_secs()))
+
+    out_line(
+        "wrote $out_path (${info.width}x${info.height}, $png_len bytes) init_ms=${fmt_delta_ms(t0, t1)} capture_ms=${fmt_delta_ms(t2, t3)} readback_ms=${fmt_delta_ms(t3, t4)} png_ms=${fmt_delta_ms(t4, t_png)} write_ms=${fmt_delta_ms(t_png, t5)} total_ms=${fmt_delta_ms(t0, t5)} dxgi=${info.used_dxgi_dup} hdr=${info.is_hdr}"
+    )
+    0u8
+}
+
+/// Single cold overlay T2 -> T3 -> T5 -> T6 -> T7 probe (used by `--bench-overlay --mode first`
+/// and when `--bench-once` is called with `--overlay` or `ZSHOT_BENCH=1`).
+priv fn run_cold_overlay_sample() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+} {
+    let t0 = native_sys.platform.PlatformSys.qpc_ns()
+    let cap = native_sys.capture.CaptureSys.init()
+    if cap == 0u64 {
+        err_line("bench-once: CaptureSys.init failed")
+        return 1u8
+    }
+    let ren = native_render.RenderSys.init(native_sys.capture.CaptureSys.d3d11_device(cap))
+    if ren == 0u64 {
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("bench-once: RenderSys.init failed")
+        return 1u8
+    }
+    let t1 = native_sys.platform.PlatformSys.qpc_ns()
+
+    // T2: shot start -> capture -> cold overlay_create -> overlay_show_freeze + D2D1 present(wait) -> WM_APP+32
+    let t2 = native_sys.platform.PlatformSys.qpc_ns()
+    let perf = core.perf.PerfSession.start(t2)
+    perf.mark("T2", t2)
+
+    let info = native_sys.capture.FrameInfo {}
+    let ok = native_sys.capture.CaptureSys.capture(cap, 0u64, mut info)
+    if ok != 1i32 || info.frame_handle == 0u64 || info.sdr_texture == 0u64 {
+        native_render.RenderSys.shutdown(ren)
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("bench-once: desktop capture failed")
+        return 1u8
+    }
+    let t3 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T3", t3)
+
+    let ov = native_render.RenderSys.overlay_create(ren)
+    if ov == 0u64 {
+        native_sys.capture.CaptureSys.release_frame(info.frame_handle)
+        native_render.RenderSys.shutdown(ren)
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("bench-once: overlay_create failed")
+        return 1u8
+    }
+    let t5 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T5", t5)
+
+    let shown = native_render.RenderSys.overlay_show_freeze(
+        ren,
+        ov,
+        info.sdr_texture,
+        info.origin_x,
+        info.origin_y,
+        info.width.to_i32(),
+        info.height.to_i32(),
+    )
+    if shown != 1i32 {
+        native_render.RenderSys.overlay_destroy(ren, ov)
+        native_sys.capture.CaptureSys.release_frame(info.frame_handle)
+        native_render.RenderSys.shutdown(ren)
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("bench-once: overlay_show_freeze failed")
+        return 1u8
+    }
+
+    let dl = native_render.DrawList.new()
+    build_bench_overlay_frame(mut dl, info.width.to_i32(), info.height.to_i32(), 0.0)
+    let presented = dl.present(ren, ov, true)
+    let t6 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T6", t6)
+
+    let evs: Vec<native_render.UiEvent> = Vec.with_capacity(32u64)
+    for _ in 0u64..32u64 {
+        evs.push(native_render.UiEvent {})
+    }
+    let got_sentinel = if presented { wait_for_ready_sentinel(ren, mut evs, 1000u64) } else { false }
+    let t7 = native_sys.platform.PlatformSys.qpc_ns()
+    perf.mark("T7", t7)
+
+    native_render.RenderSys.overlay_hide(ren, ov)
+    native_render.RenderSys.overlay_destroy(ren, ov)
+    native_sys.capture.CaptureSys.release_frame(info.frame_handle)
+    native_render.RenderSys.shutdown(ren)
+    native_sys.capture.CaptureSys.shutdown(cap)
+
+    if !presented || !got_sentinel {
+        err_line("bench-once: present=$presented sentinel=$got_sentinel")
+        return 1u8
+    }
+
+    core.perf.append_log_file("perf.log", perf.format_log_line(wall_epoch_secs()))
+    let t2_t7_ms = delta_ms_u64(t2, t7)
+    out_line("bench-sample t2_t7_ms=$t2_t7_ms")
+    out_line(
+        "bench-detail t0_t1_us=${delta_us_u64(t0, t1)} t2_t7_us=${delta_us_u64(t2, t7)} t2_t3_us=${delta_us_u64(t2, t3)} t3_t5_us=${delta_us_u64(t3, t5)} t5_t6_us=${delta_us_u64(t5, t6)} t6_t7_us=${delta_us_u64(t6, t7)} dxgi=${info.used_dxgi_dup} hdr=${info.is_hdr}"
+    )
+    0u8
+}
+
+/// 3. `--bench-once [--n N] [--overlay]`:
+/// - With `--overlay` or `ZSHOT_BENCH=1`: runs a single cold overlay `T2->T7` sample (Rust parity).
+/// - Otherwise: runs N capture + readback + parallel PNG encode iterations and prints full breakdown.
+priv fn cmd_bench_once(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    std.tasks.Tasks,
+} {
+    let env_bench = std.sys.Env.var("ZSHOT_BENCH") ?? ""
+    if has_flag(args.view_of(), "--overlay") || env_bench == "1" {
+        return run_cold_overlay_sample()
+    }
+
+    let n_str = arg_value(args.view_of(), "--n") ?? "5"
+    let n = parse_u64_positive(n_str, 5u64)
+
+    let cap = native_sys.capture.CaptureSys.init()
+    if cap == 0u64 {
+        err_line("bench-once: CaptureSys.init failed")
+        return 1u8
+    }
+    native_sys.capture.CaptureSys.warm_up(cap)
+
+    let cap_us: Vec<u64> = Vec.with_capacity(n)
+    let read_us: Vec<u64> = Vec.with_capacity(n)
+    let png_us: Vec<u64> = Vec.with_capacity(n)
+    let tot_us: Vec<u64> = Vec.with_capacity(n)
+    let bgra: Vec<u8> = []
+    let last_w: u32 = 0u32
+    let last_h: u32 = 0u32
+    let last_png_bytes: u64 = 0u64
+
+    for i in 0u64..n {
+        let t0 = native_sys.platform.PlatformSys.qpc_ns()
+        let info = native_sys.capture.FrameInfo {}
+        let ok = native_sys.capture.CaptureSys.capture(cap, 0u64, mut info)
+        if ok != 1i32 || info.frame_handle == 0u64 || info.width == 0u32 || info.height == 0u32 {
+            native_sys.capture.CaptureSys.shutdown(cap)
+            err_line("bench-once: capture failed on iter ${i + 1u64}")
+            return 1u8
+        }
+        let t1 = native_sys.platform.PlatformSys.qpc_ns()
+
+        let need = info.width.to_u64() * info.height.to_u64() * 4u64
+        if bgra.len() != need {
+            bgra = std.Vec.zeroed_u8(need)
+        }
+        let got = native_sys.capture.CaptureSys.read_bgra_full(cap, info.frame_handle, mut bgra)
+        native_sys.capture.CaptureSys.release_frame(info.frame_handle)
+        if got != need {
+            native_sys.capture.CaptureSys.shutdown(cap)
+            err_line("bench-once: readback failed on iter ${i + 1u64}")
+            return 1u8
+        }
+        let t2 = native_sys.platform.PlatformSys.qpc_ns()
+
+        let png = try {
+            core.png_codec.encode_bgra_png_par(bgra.view_of(), info.width, info.height, info.width * 4u32, true)?
+        } catch {
+            core.error.ZshotError { msg, .. } => {
+                native_sys.capture.CaptureSys.shutdown(cap)
+                err_line("bench-once: PNG encode failed: $msg")
+                return 1u8
+            }
+        }
+        let t3 = native_sys.platform.PlatformSys.qpc_ns()
+
+        last_w = info.width
+        last_h = info.height
+        last_png_bytes = png.len()
+        cap_us.push(delta_us_u64(t0, t1))
+        read_us.push(delta_us_u64(t1, t2))
+        png_us.push(delta_us_u64(t2, t3))
+        tot_us.push(delta_us_u64(t0, t3))
+
+        out_line(
+            "bench-once ${i + 1u64}/$n (${info.width}x${info.height}, ${png.len()}B) capture_ms=${fmt_delta_ms(t0, t1)} readback_ms=${fmt_delta_ms(t1, t2)} png_ms=${fmt_delta_ms(t2, t3)} total_ms=${fmt_delta_ms(t0, t3)}"
+        )
+    }
+
+    native_sys.capture.CaptureSys.shutdown(cap)
+
+    let p_cap = core.perf.compute_percentiles(cap_us.view_of())
+    let p_read = core.perf.compute_percentiles(read_us.view_of())
+    let p_png = core.perf.compute_percentiles(png_us.view_of())
+    let p_tot = core.perf.compute_percentiles(tot_us.view_of())
+
+    out_line(
+        "bench-once summary n=$n (${last_w}x${last_h}, ${last_png_bytes}B) capture_p50_ms=${fmt_ns_ms(p_cap.p50 * 1000u64)} readback_p50_ms=${fmt_ns_ms(p_read.p50 * 1000u64)} png_p50_ms=${fmt_ns_ms(p_png.p50 * 1000u64)} total_p50_ms=${fmt_ns_ms(p_tot.p50 * 1000u64)} total_p95_ms=${fmt_ns_ms(p_tot.p95 * 1000u64)}"
+    )
+    0u8
+}
+
+/// 4. `--bench-overlay --mode first|warm --n N`: exact parity with Rust `--bench-overlay`.
+priv fn cmd_bench_overlay(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+} {
+    let mode = arg_value(args.view_of(), "--mode") ?? "warm"
+    let n_str = arg_value(args.view_of(), "--n") ?? "30"
+    let n = parse_u64_positive(n_str, 30u64)
+
+    if mode == "first" {
+        return bench_overlay_first(n)
+    }
+    if mode == "warm" {
+        return bench_overlay_warm(n)
+    }
+    err_line("unknown --mode $mode (expected first or warm)")
+    1u8
+}
+
+priv fn bench_overlay_first(n: u64) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+} {
+    let samples_ms: Vec<u64> = Vec.with_capacity(n)
+    let samples_us: Vec<u64> = Vec.with_capacity(n)
+    let t2_t3_all: Vec<u64> = Vec.with_capacity(n)
+    let t3_t5_all: Vec<u64> = Vec.with_capacity(n)
+    let t5_t6_all: Vec<u64> = Vec.with_capacity(n)
+    let t6_t7_all: Vec<u64> = Vec.with_capacity(n)
+    let buf: [u8; 4096] = [0u8; 4096]
+
+    for i in 0u64..n {
+        let out_len: u64 = 0u64
+        let rc = native_sys.platform.PlatformSys.run_self("--bench-once --overlay", mut buf, mut out_len)
+        let stdout = if out_len > 0u64 {
+            std.text.from_utf8_slice(buf[0u64..out_len]) ?? ""
+        } else {
+            ""
+        }
+        if rc != 0i32 {
+            err_line("bench-overlay first #${i + 1u64} failed (rc=$rc): ${stdout.trim()}")
+            return 1u8
+        }
+
+        let parsed = parse_bench_sample_stdout(stdout)
+        if !parsed.found {
+            err_line("bench-overlay first #${i + 1u64} missing bench-sample line: ${stdout.trim()}")
+            return 1u8
+        }
+
+        samples_ms.push(parsed.t2_t7_ms)
+        samples_us.push(parsed.t2_t7_us)
+        t2_t3_all.push(parsed.t2_t3_us)
+        t3_t5_all.push(parsed.t3_t5_us)
+        t5_t6_all.push(parsed.t5_t6_us)
+        t6_t7_all.push(parsed.t6_t7_us)
+
+        out_line(
+            "first sample ${i + 1u64}/$n t2_t7_ms=${parsed.t2_t7_ms} (${fmt_ns_ms(parsed.t2_t7_us * 1000u64)}ms: cap=${fmt_ns_ms(parsed.t2_t3_us * 1000u64)}ms ov_create=${fmt_ns_ms(parsed.t3_t5_us * 1000u64)}ms present_commit=${fmt_ns_ms(parsed.t5_t6_us * 1000u64)}ms sentinel=${fmt_ns_ms(parsed.t6_t7_us * 1000u64)}ms)"
+        )
+    }
+
+    let stats_ms = core.perf.compute_percentiles(samples_ms.view_of())
+    let stats_us = core.perf.compute_percentiles(samples_us.view_of())
+    let p_cap = core.perf.compute_percentiles(t2_t3_all.view_of())
+    let p_ov = core.perf.compute_percentiles(t3_t5_all.view_of())
+    let p_pr = core.perf.compute_percentiles(t5_t6_all.view_of())
+    let p_sn = core.perf.compute_percentiles(t6_t7_all.view_of())
+
+    let summary_path = try {
+        core.perf.write_perf_summary("first", samples_ms.view_of())?
+    } catch {
+        core.error.ZshotError { msg, .. } => {
+            err_line("bench-overlay first: failed to write perf-summary.json: $msg")
+            return 1u8
+        }
+    }
+
+    out_line(
+        "first summary n=${stats_ms.n} t2_t7_ms(int) p50=${stats_ms.p50} p95=${stats_ms.p95} p99=${stats_ms.p99} | exact_ms p50=${fmt_ns_ms(stats_us.p50 * 1000u64)} p95=${fmt_ns_ms(stats_us.p95 * 1000u64)} p99=${fmt_ns_ms(stats_us.p99 * 1000u64)} | stages_p50 cap=${fmt_ns_ms(p_cap.p50 * 1000u64)}ms ov=${fmt_ns_ms(p_ov.p50 * 1000u64)}ms present=${fmt_ns_ms(p_pr.p50 * 1000u64)}ms sentinel=${fmt_ns_ms(p_sn.p50 * 1000u64)}ms"
+    )
+    out_line("wrote $summary_path")
+    0u8
+}
+
+priv fn bench_overlay_warm(n: u64) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+} {
+    let cap = native_sys.capture.CaptureSys.init()
+    if cap == 0u64 {
+        err_line("bench-overlay warm: CaptureSys.init failed")
+        return 1u8
+    }
+    native_sys.capture.CaptureSys.warm_up(cap)
+
+    let ren = native_render.RenderSys.init(native_sys.capture.CaptureSys.d3d11_device(cap))
+    if ren == 0u64 {
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("bench-overlay warm: RenderSys.init failed")
+        return 1u8
+    }
+    let ov = native_render.RenderSys.overlay_create(ren)
+    if ov == 0u64 {
+        native_render.RenderSys.shutdown(ren)
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("bench-overlay warm: overlay_create failed")
+        return 1u8
+    }
+
+    let evs: Vec<native_render.UiEvent> = Vec.with_capacity(32u64)
+    for _ in 0u64..32u64 {
+        evs.push(native_render.UiEvent {})
+    }
+    let dl = native_render.DrawList.new()
+
+    // One unmeasured warm-up cycle so DWM swapchain & D2D1/DWrite caches reflect resident warm state.
+    let winfo = native_sys.capture.FrameInfo {}
+    if native_sys.capture.CaptureSys.capture(cap, 0u64, mut winfo) == 1i32 && winfo.frame_handle != 0u64 {
+        if native_render.RenderSys.overlay_show_freeze(
+            ren, ov, winfo.sdr_texture, winfo.origin_x, winfo.origin_y, winfo.width.to_i32(), winfo.height.to_i32()
+        ) == 1i32 {
+            build_bench_overlay_frame(mut dl, winfo.width.to_i32(), winfo.height.to_i32(), 0.0)
+            let _ = dl.present(ren, ov, true)
+            let _ = wait_for_ready_sentinel(ren, mut evs, 1000u64)
+            native_render.RenderSys.overlay_hide(ren, ov)
+        }
+        native_sys.capture.CaptureSys.release_frame(winfo.frame_handle)
+        let _ = native_render.RenderSys.poll_events(ren, 0u32, mut evs)
+        native_sys.platform.PlatformSys.sleep_ms(16u32)
+    }
+
+    let samples_ms: Vec<u64> = Vec.with_capacity(n)
+    let samples_us: Vec<u64> = Vec.with_capacity(n)
+    let cap_us: Vec<u64> = Vec.with_capacity(n)
+    let show_us: Vec<u64> = Vec.with_capacity(n)
+    let pres_us: Vec<u64> = Vec.with_capacity(n)
+    let sent_us: Vec<u64> = Vec.with_capacity(n)
+
+    for i in 0u64..n {
+        // Drain any idle messages (e.g. previous hide's focus loss) before hotkey T2.
+        let _ = native_render.RenderSys.poll_events(ren, 0u32, mut evs)
+        let t2 = native_sys.platform.PlatformSys.qpc_ns()
+        let info = native_sys.capture.FrameInfo {}
+        let ok = native_sys.capture.CaptureSys.capture(cap, 0u64, mut info)
+        if ok != 1i32 || info.frame_handle == 0u64 || info.sdr_texture == 0u64 {
+            native_render.RenderSys.overlay_destroy(ren, ov)
+            native_render.RenderSys.shutdown(ren)
+            native_sys.capture.CaptureSys.shutdown(cap)
+            err_line("bench-overlay warm: capture failed on iter ${i + 1u64}")
+            return 1u8
+        }
+        let t3 = native_sys.platform.PlatformSys.qpc_ns()
+
+        let shown = native_render.RenderSys.overlay_show_freeze(
+            ren,
+            ov,
+            info.sdr_texture,
+            info.origin_x,
+            info.origin_y,
+            info.width.to_i32(),
+            info.height.to_i32(),
+        )
+        let t5 = native_sys.platform.PlatformSys.qpc_ns()
+
+        build_bench_overlay_frame(mut dl, info.width.to_i32(), info.height.to_i32(), i.to_f32() * 0.05)
+        let presented = if shown == 1i32 { dl.present(ren, ov, true) } else { false }
+        let t6 = native_sys.platform.PlatformSys.qpc_ns()
+
+        let got_sentinel = if presented { wait_for_ready_sentinel(ren, mut evs, 1000u64) } else { false }
+        let t7 = native_sys.platform.PlatformSys.qpc_ns()
+
+        native_render.RenderSys.overlay_hide(ren, ov)
+        native_sys.capture.CaptureSys.release_frame(info.frame_handle)
+        let _ = native_render.RenderSys.poll_events(ren, 0u32, mut evs)
+
+        if !presented || !got_sentinel {
+            native_render.RenderSys.overlay_destroy(ren, ov)
+            native_render.RenderSys.shutdown(ren)
+            native_sys.capture.CaptureSys.shutdown(cap)
+            err_line("bench-overlay warm: iter ${i + 1u64} failed (shown=$shown present=$presented sentinel=$got_sentinel)")
+            return 1u8
+        }
+
+        let ms = delta_ms_u64(t2, t7)
+        samples_ms.push(ms)
+        samples_us.push(delta_us_u64(t2, t7))
+        cap_us.push(delta_us_u64(t2, t3))
+        show_us.push(delta_us_u64(t3, t5))
+        pres_us.push(delta_us_u64(t5, t6))
+        sent_us.push(delta_us_u64(t6, t7))
+
+        out_line(
+            "bench-sample ${i + 1u64}/$n t2_t7_ms=$ms (${fmt_delta_ms(t2, t7)}ms: cap=${fmt_delta_ms(t2, t3)}ms show=${fmt_delta_ms(t3, t5)}ms present=${fmt_delta_ms(t5, t6)}ms sentinel=${fmt_delta_ms(t6, t7)}ms)"
+        )
+
+        if i + 1u64 < n {
+            native_sys.platform.PlatformSys.sleep_ms(16u32)
+        }
+    }
+
+    native_render.RenderSys.overlay_destroy(ren, ov)
+    native_render.RenderSys.shutdown(ren)
+    native_sys.capture.CaptureSys.shutdown(cap)
+
+    let stats_ms = core.perf.compute_percentiles(samples_ms.view_of())
+    let stats_us = core.perf.compute_percentiles(samples_us.view_of())
+    let p_cap = core.perf.compute_percentiles(cap_us.view_of())
+    let p_show = core.perf.compute_percentiles(show_us.view_of())
+    let p_pres = core.perf.compute_percentiles(pres_us.view_of())
+    let p_sent = core.perf.compute_percentiles(sent_us.view_of())
+
+    let summary_path = try {
+        core.perf.write_perf_summary("warm", samples_ms.view_of())?
+    } catch {
+        core.error.ZshotError { msg, .. } => {
+            err_line("bench-overlay warm: failed to write perf-summary.json: $msg")
+            return 1u8
+        }
+    }
+
+    out_line(
+        "warm summary n=${stats_ms.n} t2_t7_ms(int) p50=${stats_ms.p50} p95=${stats_ms.p95} p99=${stats_ms.p99} | exact_ms p50=${fmt_ns_ms(stats_us.p50 * 1000u64)} p95=${fmt_ns_ms(stats_us.p95 * 1000u64)} p99=${fmt_ns_ms(stats_us.p99 * 1000u64)} | stages_p50 cap=${fmt_ns_ms(p_cap.p50 * 1000u64)}ms show=${fmt_ns_ms(p_show.p50 * 1000u64)}ms present=${fmt_ns_ms(p_pres.p50 * 1000u64)}ms sentinel=${fmt_ns_ms(p_sent.p50 * 1000u64)}ms"
+    )
+    out_line("wrote $summary_path")
+    0u8
+}
+
+/// 5. `--stress-overlay [N]`: runs N warm overlay cycles and reports memory & warm latency.
+priv fn cmd_stress_overlay(args: Vec<str>) -> u8 needs {
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+} {
+    let n: u64 = if args.len() > 1u64 { parse_u64_positive(args[1u64], 100u64) } else { 100u64 }
+
+    let cap = native_sys.capture.CaptureSys.init()
+    if cap == 0u64 {
+        err_line("stress-overlay: CaptureSys.init failed")
+        return 1u8
+    }
+    native_sys.capture.CaptureSys.warm_up(cap)
+
+    let ren = native_render.RenderSys.init(native_sys.capture.CaptureSys.d3d11_device(cap))
+    if ren == 0u64 {
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("stress-overlay: RenderSys.init failed")
+        return 1u8
+    }
+    let ov = native_render.RenderSys.overlay_create(ren)
+    if ov == 0u64 {
+        native_render.RenderSys.shutdown(ren)
+        native_sys.capture.CaptureSys.shutdown(cap)
+        err_line("stress-overlay: overlay_create failed")
+        return 1u8
+    }
+
+    let evs: Vec<native_render.UiEvent> = Vec.with_capacity(32u64)
+    for _ in 0u64..32u64 {
+        evs.push(native_render.UiEvent {})
+    }
+    let dl = native_render.DrawList.new()
+    let samples_us: Vec<u64> = Vec.with_capacity(n)
+
+    let ws10: u64 = 0u64
+    let priv10: u64 = 0u64
+    let ws_n: u64 = 0u64
+    let priv_n: u64 = 0u64
+    let peak_ws: u64 = 0u64
+    let peak_priv: u64 = 0u64
+    let mark10_at: u64 = if n >= 10u64 { 10u64 } else { 1u64 }
+
+    for i in 0u64..n {
+        // Drain any idle messages (e.g. previous hide's focus loss) before hotkey T2.
+        let _ = native_render.RenderSys.poll_events(ren, 0u32, mut evs)
+        let t2 = native_sys.platform.PlatformSys.qpc_ns()
+        let info = native_sys.capture.FrameInfo {}
+        let ok = native_sys.capture.CaptureSys.capture(cap, 0u64, mut info)
+        if ok != 1i32 || info.frame_handle == 0u64 || info.sdr_texture == 0u64 {
+            native_render.RenderSys.overlay_destroy(ren, ov)
+            native_render.RenderSys.shutdown(ren)
+            native_sys.capture.CaptureSys.shutdown(cap)
+            err_line("stress-overlay: capture failed at cycle ${i + 1u64}")
+            return 1u8
+        }
+
+        let shown = native_render.RenderSys.overlay_show_freeze(
+            ren,
+            ov,
+            info.sdr_texture,
+            info.origin_x,
+            info.origin_y,
+            info.width.to_i32(),
+            info.height.to_i32(),
+        )
+        build_bench_overlay_frame(mut dl, info.width.to_i32(), info.height.to_i32(), i.to_f32() * 0.05)
+        let presented = if shown == 1i32 { dl.present(ren, ov, true) } else { false }
+        let got_sentinel = if presented { wait_for_ready_sentinel(ren, mut evs, 1000u64) } else { false }
+        let t7 = native_sys.platform.PlatformSys.qpc_ns()
+
+        native_render.RenderSys.overlay_hide(ren, ov)
+        native_sys.capture.CaptureSys.release_frame(info.frame_handle)
+        let _ = native_render.RenderSys.poll_events(ren, 0u32, mut evs)
+
+        if !presented || !got_sentinel {
+            native_render.RenderSys.overlay_destroy(ren, ov)
+            native_render.RenderSys.shutdown(ren)
+            native_sys.capture.CaptureSys.shutdown(cap)
+            err_line("stress-overlay: failed at cycle ${i + 1u64}")
+            return 1u8
+        }
+
+        samples_us.push(delta_us_u64(t2, t7))
+
+        let ws = native_sys.platform.PlatformSys.working_set_bytes()
+        let pr = native_sys.platform.PlatformSys.private_bytes()
+        if ws > peak_ws { peak_ws = ws }
+        if pr > peak_priv { peak_priv = pr }
+
+        let done = i + 1u64
+        if done == mark10_at {
+            ws10 = ws
+            priv10 = pr
+        }
+        if done == n {
+            ws_n = ws
+            priv_n = pr
+        }
+
+        if done < n {
+            native_sys.platform.PlatformSys.sleep_ms(16u32)
+        }
+    }
+
+    native_render.RenderSys.overlay_destroy(ren, ov)
+    native_render.RenderSys.shutdown(ren)
+    native_sys.capture.CaptureSys.shutdown(cap)
+
+    let stats_us = core.perf.compute_percentiles(samples_us.view_of())
+    let ws_delta = ws_n.to_i64() - ws10.to_i64()
+    let priv_delta = priv_n.to_i64() - priv10.to_i64()
+
+    out_line(
+        "stress n=$n ws10_bytes=$ws10 wsN_bytes=$ws_n priv10_bytes=$priv10 privN_bytes=$priv_n peak_ws_bytes=$peak_ws peak_priv_bytes=$peak_priv"
+    )
+    out_line(
+        "stress ws_delta_${mark10_at}_to_${n}=$ws_delta priv_delta_${mark10_at}_to_${n}=$priv_delta warm_p50_ms=${fmt_ns_ms(stats_us.p50 * 1000u64)} warm_p95_ms=${fmt_ns_ms(stats_us.p95 * 1000u64)} warm_p99_ms=${fmt_ns_ms(stats_us.p99 * 1000u64)}"
+    )
+    out_line(
+        "stress_mib ws10=${fmt_mib(ws10)}MiB wsN=${fmt_mib(ws_n)}MiB priv10=${fmt_mib(priv10)}MiB privN=${fmt_mib(priv_n)}MiB peak_ws=${fmt_mib(peak_ws)}MiB peak_priv=${fmt_mib(peak_priv)}MiB"
+    )
+    0u8
+}
+
+/// Decoded image in tight top-down BGRA8 for OCR.
+priv struct LoadedBgra {
+    bgra: Vec<u8>
+    width: u32
+    height: u32
+}
+
+/// Converts decoded PNG pixels (RGB8 or RGBA8) into tight top-down BGRA8.
+priv fn decoded_png_to_bgra(dec: core.png_codec.DecodedPng) -> Option<LoadedBgra> {
+    let w = dec.width
+    let h = dec.height
+    if w == 0u32 || h == 0u32 { return .None }
+    let n_px = w.to_u64() * h.to_u64()
+    let out = std.Vec.zeroed_u8(n_px * 4u64)
+
+    if dec.color_type == 2u8 {
+        if dec.pixels.len() < n_px * 3u64 { return .None }
+        for i in 0u64..n_px {
+            let s = i * 3u64
+            let d = i * 4u64
+            out[d] = dec.pixels[s + 2u64]        // B
+            out[d + 1u64] = dec.pixels[s + 1u64] // G
+            out[d + 2u64] = dec.pixels[s]        // R
+            out[d + 3u64] = 255u8                // A
+        }
+        return .Some(LoadedBgra { bgra: out, width: w, height: h })
+    }
+    if dec.color_type == 6u8 {
+        if dec.pixels.len() < n_px * 4u64 { return .None }
+        for i in 0u64..n_px {
+            let s = i * 4u64
+            out[s] = dec.pixels[s + 2u64]        // B
+            out[s + 1u64] = dec.pixels[s + 1u64] // G
+            out[s + 2u64] = dec.pixels[s]        // R
+            out[s + 3u64] = dec.pixels[s + 3u64] // A
+        }
+        return .Some(LoadedBgra { bgra: out, width: w, height: h })
+    }
+    .None
+}
+
+/// Decodes a 24-bit or 32-bit uncompressed Windows BMP (bottom-up or top-down) into tight top-down BGRA8.
+@overflow(wrap)
+priv fn decode_bmp_bgra(raw: [u8]) -> Option<LoadedBgra> {
+    if raw.len() < 54u64 { return .None }
+    if raw[0u64] != 66u8 || raw[1u64] != 77u8 { return .None } // "BM"
+
+    let data_off = raw[10u64].to_u64()
+        + (raw[11u64].to_u64() << 8u64)
+        + (raw[12u64].to_u64() << 16u64)
+        + (raw[13u64].to_u64() << 24u64)
+    let w_u = raw[18u64].to_u32()
+        + (raw[19u64].to_u32() << 8u32)
+        + (raw[20u64].to_u32() << 16u32)
+        + (raw[21u64].to_u32() << 24u32)
+    let h_raw = raw[22u64].to_i32()
+        + (raw[23u64].to_i32() << 8i32)
+        + (raw[24u64].to_i32() << 16i32)
+        + (raw[25u64].to_i32() << 24i32)
+    let bpp = raw[28u64].to_u32() + (raw[29u64].to_u32() << 8u32)
+    let comp = raw[30u64].to_u32()
+        + (raw[31u64].to_u32() << 8u32)
+        + (raw[32u64].to_u32() << 16u32)
+        + (raw[33u64].to_u32() << 24u32)
+
+    let top_down = h_raw < 0i32
+    let h_u = if top_down { (0i32 - h_raw).to_u32() } else { h_raw.to_u32() }
+    if w_u == 0u32 || h_u == 0u32 || (bpp != 24u32 && bpp != 32u32) { return .None }
+    // Allow BI_RGB (0) and BI_BITFIELDS (3) for 32bpp
+    if comp != 0u32 && !(comp == 3u32 && bpp == 32u32) { return .None }
+
+    let bytes_per_px = (bpp / 8u32).to_u64()
+    let src_stride = ((w_u.to_u64() * bytes_per_px + 3u64) / 4u64) * 4u64
+    let dst_len = w_u.to_u64() * h_u.to_u64() * 4u64
+    let out = std.Vec.zeroed_u8(dst_len)
+
+    for y in 0u64..h_u.to_u64() {
+        let src_y = if top_down { y } else { h_u.to_u64() - 1u64 - y }
+        let srow = data_off + src_y * src_stride
+        let drow = y * w_u.to_u64() * 4u64
+        for x in 0u64..w_u.to_u64() {
+            let sp = srow + x * bytes_per_px
+            let dp = drow + x * 4u64
+            if sp + bytes_per_px <= raw.len() {
+                out[dp] = raw[sp]
+                out[dp + 1u64] = raw[sp + 1u64]
+                out[dp + 2u64] = raw[sp + 2u64]
+                out[dp + 3u64] = if bytes_per_px == 4u64 { raw[sp + 3u64] } else { 255u8 }
+            }
+        }
+    }
+    .Some(LoadedBgra { bgra: out, width: w_u, height: h_u })
+}
+
+/// Decodes either a PNG or 24/32bpp BMP byte buffer into tight top-down BGRA8.
+priv fn decode_image_bytes_bgra(raw: [u8]) -> Result<LoadedBgra, str> {
+    // Check PNG 8-byte signature
+    if raw.len() >= 8u64
+        && raw[0u64] == 137u8 && raw[1u64] == 80u8 && raw[2u64] == 78u8 && raw[3u64] == 71u8
+        && raw[4u64] == 13u8 && raw[5u64] == 10u8 && raw[6u64] == 26u8 && raw[7u64] == 10u8
+    {
+        let dec = try {
+            core.png_codec.decode_png(raw)?
+        } catch {
+            core.error.ZshotError { msg, .. } => return .Err("PNG decode failed: $msg")
+        }
+        if decoded_png_to_bgra(dec) is .Some(img) {
+            return .Ok(img)
+        }
+        return .Err("unsupported PNG color type (only RGB8/RGBA8 supported)")
+    }
+
+    // Check BMP "BM" signature
+    if raw.len() >= 54u64 && raw[0u64] == 66u8 && raw[1u64] == 77u8 {
+        if decode_bmp_bgra(raw) is .Some(img) {
+            return .Ok(img)
+        }
+        return .Err("unsupported BMP format (only uncompressed 24bpp/32bpp supported)")
+    }
+
+    .Err("unrecognized image format (expected PNG or 24/32bpp BMP)")
+}
+
+/// 6. `--ocr-check <bmp_or_png_path> [--fast]`: loads image, runs PP-OCRv6 Small/Tiny cold & warm.
+priv fn cmd_ocr_check(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_ai.ort.OrtSys,
+} {
+    let fast = has_flag(args.view_of(), "--fast")
+    let img_path = ""
+    for i in 1u64..args.len() {
+        let a = args[i]
+        if !a.starts_with("-") && img_path.is_empty() {
+            img_path = a.clone()
+        }
+    }
+    if img_path.is_empty() {
+        err_line("usage: Zshot.exe --ocr-check <png_or_bmp_path> [--fast]")
+        return 1u8
+    }
+
+    let raw = try {
+        std.sys.Fs.read(img_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            err_line("ocr-check: cannot read file: $img_path")
+            return 1u8
+        }
+    }
+
+    let img = match decode_image_bytes_bgra(raw.view_of()) {
+        .Ok(v) => v
+        .Err(msg) => {
+            err_line("ocr-check: $msg ($img_path)")
+            return 1u8
+        }
+    }
+
+    let settings = core.config.load_settings()
+    let .Some(models_dir) = ai.ocr_engine.resolve_models_dir(settings.ocr.models_dir) else {
+        err_line("ocr-check: PP-OCRv6 models/v6 directory not found")
+        return 1u8
+    }
+
+    let label = ai.ocr_engine.active_engine(fast, models_dir) ?? (if fast { ai.ocr_engine.TINY_LABEL } else { ai.ocr_engine.SMALL_LABEL })
+    let dll_dir = native_ai.ort.get_exe_dir()
+    let eng = ai.ocr_engine.OcrEngine.with_dll_dir(fast, dll_dir, 0u32)
+    let stride = img.width * 4u32
+
+    let t0 = native_sys.platform.PlatformSys.qpc_ns()
+    let cold_text = try {
+        eng.recognize_bgra(img.bgra.view_of(), img.width, img.height, stride, models_dir, fast)?
+    } catch {
+        core.error.ZshotError { msg, .. } => {
+            eng.unload()
+            err_line("ocr-check: cold OCR failed: $msg")
+            return 1u8
+        }
+    }
+    let t1 = native_sys.platform.PlatformSys.qpc_ns()
+
+    let t2 = native_sys.platform.PlatformSys.qpc_ns()
+    let warm_text = try {
+        eng.recognize_bgra(img.bgra.view_of(), img.width, img.height, stride, models_dir, fast)?
+    } catch {
+        core.error.ZshotError { msg, .. } => {
+            eng.unload()
+            err_line("ocr-check: warm OCR failed: $msg")
+            return 1u8
+        }
+    }
+    let t3 = native_sys.platform.PlatformSys.qpc_ns()
+    eng.unload()
+
+    out_line(
+        "ocr-check engine=\"$label\" size=${img.width}x${img.height} cold_ms=${fmt_delta_ms(t0, t1)} warm_ms=${fmt_delta_ms(t2, t3)} bytes=${warm_text.len()} match=${cold_text == warm_text}"
+    )
+    out_line(warm_text)
+    0u8
+}
+
+test "cli arg parsing, formatting, and bench-sample stdout parser" {
+    let args: Vec<str> = ["--bench-overlay", "--mode", "first", "--n", "12", "--fast"]
+    assert arg_value(args.view_of(), "--mode") == .Some("first")
+    assert arg_value(args.view_of(), "--n") == .Some("12")
+    assert arg_value(args.view_of(), "--missing").is_none()
+    assert has_flag(args.view_of(), "--fast")
+    assert !has_flag(args.view_of(), "--copy")
+    assert parse_u64_positive("25", 10u64) == 25u64
+    assert parse_u64_positive("0", 10u64) == 10u64
+    assert parse_u64_positive("bad", 10u64) == 10u64
+
+    assert fmt_ns_ms(5_812_000u64) == "5.812"
+    assert fmt_ns_ms(34_000u64) == "0.034"
+    assert fmt_mib(10u64 * 1024u64 * 1024u64 + 512u64 * 1024u64) == "10.50"
+    assert parent_dir("C:\\Temp\\sub\\shot.png") == "C:\\Temp\\sub"
+    assert parent_dir("shot.png") == ""
+    assert parent_dir("C:\\shot.png") == ""
+
+    let sample_out = "bench-sample t2_t7_ms=14\nbench-detail t0_t1_us=9200 t2_t7_us=14320 t2_t3_us=4100 t3_t5_us=2800 t5_t6_us=7350 t6_t7_us=70 dxgi=1 hdr=1\n"
+    let parsed = parse_bench_sample_stdout(sample_out)
+    assert parsed.found
+    assert parsed.t2_t7_ms == 14u64
+    assert parsed.t2_t7_us == 14320u64
+    assert parsed.t2_t3_us == 4100u64
+    assert parsed.t3_t5_us == 2800u64
+    assert parsed.t5_t6_us == 7350u64
+    assert parsed.t6_t7_us == 70u64
+}
+
+test "cli image loader decodes PNG RGB8/RGBA8 and 24bpp/32bpp BMP to BGRA8" {
+    // 2x2 BGRA8 -> encode PNG (RGB8 opaque) -> decode back to BGRA8 and verify exact pixels
+    let src_bgra: [u8; 16] = [
+        10u8, 20u8, 30u8, 255u8,   40u8, 50u8, 60u8, 255u8,
+        70u8, 80u8, 90u8, 255u8,   100u8, 110u8, 120u8, 255u8,
+    ]
+    let png = core.png_codec.encode_bgra_png(src_bgra, 2u32, 2u32, 8u32, true)?
+    let loaded = match decode_image_bytes_bgra(png.view_of()) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            LoadedBgra { bgra: [], width: 0u32, height: 0u32 }
+        }
+    }
+    assert loaded.width == 2u32 && loaded.height == 2u32 && loaded.bgra.len() == 16u64
+    for i in 0u64..16u64 {
+        assert loaded.bgra[i] == src_bgra[i]
+    }
+
+    // Minimal 1x1 24bpp bottom-up BMP (pixel BGR = [11, 22, 33])
+    let bmp = std.bytes.Bytes.with_capacity(58u64)
+    bmp.push_byte(66u8) // 'B'
+    bmp.push_byte(77u8) // 'M'
+    bmp.push_u32_le(58u32) // file size
+    bmp.push_u32_le(0u32)  // reserved
+    bmp.push_u32_le(54u32) // pixel offset
+    bmp.push_u32_le(40u32) // BITMAPINFOHEADER
+    bmp.push_u32_le(1u32)  // width = 1
+    bmp.push_u32_le(1u32)  // height = 1 (bottom-up)
+    bmp.push_u16_le(1u16)  // planes
+    bmp.push_u16_le(24u16) // bpp
+    bmp.push_u32_le(0u32)  // BI_RGB
+    bmp.push_u32_le(4u32)  // image size
+    bmp.push_u32_le(0u32)
+    bmp.push_u32_le(0u32)
+    bmp.push_u32_le(0u32)
+    bmp.push_u32_le(0u32)
+    bmp.push_bytes([11u8, 22u8, 33u8, 0u8]) // 1 BGR pixel + 1 pad byte
+
+    let bmp_img = match decode_image_bytes_bgra(bmp.view_of()) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            LoadedBgra { bgra: [], width: 0u32, height: 0u32 }
+        }
+    }
+    assert bmp_img.width == 1u32 && bmp_img.height == 1u32 && bmp_img.bgra.len() == 4u64
+    assert bmp_img.bgra[0u64] == 11u8 && bmp_img.bgra[1u64] == 22u8 && bmp_img.bgra[2u64] == 33u8 && bmp_img.bgra[3u64] == 255u8
+}
+
+test "cli self-test subsystem probe lifecycle (host, hook, tray, capture, render, ort)" {
+    provide {
+        native_sys.platform.PlatformSys,
+        native_sys.capture.CaptureSys,
+        native_render.RenderSys,
+        native_ai.ort.OrtSys,
+    } {
+        let host = native_sys.platform.PlatformSys.host_create()
+        assert host != 0u64
+        let bindings = bindings_to_c(core.hotkey.HotkeyBindings.defaults())
+        assert native_sys.platform.PlatformSys.hook_install(host, bindings) >= 1i32
+        assert native_sys.platform.PlatformSys.tray_create(host, "Ctrl+Alt+A", "Ctrl+Alt+W", "PrtSc") == 1i32
+
+        let cap = native_sys.capture.CaptureSys.init()
+        assert cap != 0u64
+        let ren = native_render.RenderSys.init(native_sys.capture.CaptureSys.d3d11_device(cap))
+        assert ren != 0u64
+        let ort = native_ai.ort.OrtSys.init("dist")
+        assert ort != 0u64 && native_ai.ort.OrtSys.is_available(ort) == 1i32
+
+        native_ai.ort.OrtSys.shutdown(ort)
+        native_render.RenderSys.shutdown(ren)
+        native_sys.capture.CaptureSys.shutdown(cap)
+        native_sys.platform.PlatformSys.tray_destroy(host)
+        native_sys.platform.PlatformSys.hook_uninstall(host)
+        native_sys.platform.PlatformSys.host_destroy(host)
+    }
+}

@@ -1,0 +1,1024 @@
+namespace ai.ocr_prepost
+
+pub const DET_SCORE_THRESH: f32 = 0.2
+pub const DET_BOX_THRESH: f32 = 0.45
+pub const DET_UNCLIP_RATIO: f32 = 1.4
+pub const DET_MAX_CANDIDATES: u32 = 3000
+pub const DET_LIMIT_SIDE_LEN: u32 = 960
+pub const DET_MAX_SIDE_LIMIT: u32 = 4000
+pub const DET_MIN_SIZE: f32 = 3.0
+
+pub const REC_IMG_H: u32 = 48
+pub const REC_BASE_W: u32 = 320
+pub const REC_MAX_IMG_W: u32 = 3200
+
+@derive(Copy, Eq)
+pub struct Point2f {
+    pub x: f32
+    pub y: f32
+}
+
+/// Ordered 4-point quadrilateral [top-left, top-right, bottom-right, bottom-left].
+@derive(Copy)
+pub struct DetBox {
+    pub p0: ai.ocr_prepost.Point2f
+    pub p1: ai.ocr_prepost.Point2f
+    pub p2: ai.ocr_prepost.Point2f
+    pub p3: ai.ocr_prepost.Point2f
+    pub score: f32
+}
+
+pub struct DetInput {
+    pub tensor: Vec<f32>
+    pub det_w: u32
+    pub det_h: u32
+    pub eff_w: u32
+    pub eff_h: u32
+}
+
+pub struct RecBatchInput {
+    pub tensor: Vec<f32>
+    pub batch_size: u32
+    pub height: u32
+    pub width: u32
+}
+
+pub struct CharDict {
+    pub entries: Vec<str>
+}
+
+pub struct DecodedLine {
+    pub text: str
+    pub confidence: f32
+}
+
+/// Rounds up to a multiple of 32 (minimum 32).
+pub fn align32(n: u32) -> u32 {
+    if n <= 32u32 { return 32u32 }
+    ((n + 31u32) / 32u32) * 32u32
+}
+
+/// Computes DBNet target dimensions matching PaddleOCR `DetResizeForTest` (LimitType::Max).
+pub fn compute_det_dims(src_w: u32, src_h: u32, limit_side_len: u32, max_side_limit: u32) -> (u32, u32, u32, u32) {
+    let eff_w = src_w
+    let eff_h = src_h
+    if eff_w + eff_h < 64u32 {
+        if eff_w < 32u32 { eff_w = 32u32 }
+        if eff_h < 32u32 { eff_h = 32u32 }
+    }
+
+    let max_side = if eff_w > eff_h { eff_w } else { eff_h }
+    let ratio: f32 = if max_side > limit_side_len && limit_side_len > 0u32 {
+        limit_side_len.to_f32() / max_side.to_f32()
+    } else {
+        1.0f32
+    }
+
+    let rw = (eff_w.to_f32() * ratio).to_u32()
+    let rh = (eff_h.to_f32() * ratio).to_u32()
+
+    let rmax = if rw > rh { rw } else { rh }
+    if rmax > max_side_limit && max_side_limit > 0u32 {
+        let lr = max_side_limit.to_f32() / rmax.to_f32()
+        rw = (rw.to_f32() * lr).to_u32()
+        rh = (rh.to_f32() * lr).to_u32()
+    }
+
+    // Round to nearest multiple of 32 (minimum 32), matching PaddleOCR.
+    let det_w = ((rw + 16u32) / 32u32) * 32u32
+    let det_h = ((rh + 16u32) / 32u32) * 32u32
+    if det_w < 32u32 { det_w = 32u32 }
+    if det_h < 32u32 { det_h = 32u32 }
+    (det_w, det_h, eff_w, eff_h)
+}
+
+/// Single-pass bilinear resize + ImageNet BGR CHW normalization directly from BGRA8 pixels.
+/// Matches PaddleOCR / oar-ocr DBNet normalization: BGR channel order, mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225].
+@overflow(wrap)
+pub fn prepare_det_input(
+    bgra: [u8],
+    src_w: u32,
+    src_h: u32,
+    stride: u32,
+    limit_side_len: u32,
+) -> ai.ocr_prepost.DetInput {
+    if src_w == 0u32 || src_h == 0u32 {
+        return ai.ocr_prepost.DetInput { tensor: [], det_w: 0u32, det_h: 0u32, eff_w: 0u32, eff_h: 0u32 }
+    }
+    let (det_w, det_h, eff_w, eff_h) = ai.ocr_prepost.compute_det_dims(
+        src_w,
+        src_h,
+        limit_side_len,
+        ai.ocr_prepost.DET_MAX_SIDE_LIMIT,
+    )
+
+    let dw = det_w.to_u64()
+    let dh = det_h.to_u64()
+    let plane = dw * dh
+    let total = 3u64 * plane
+    let tensor: Vec<f32> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        tensor.push(0.0f32)
+    }
+
+    // Channel 0 = B, Channel 1 = G, Channel 2 = R (matches oar-ocr NormalizeImage BGR order).
+    let a0: f32 = 1.0f32 / (255.0f32 * 0.229f32)
+    let b0: f32 = -0.485f32 / 0.229f32
+    let a1: f32 = 1.0f32 / (255.0f32 * 0.224f32)
+    let b1: f32 = -0.456f32 / 0.224f32
+    let a2: f32 = 1.0f32 / (255.0f32 * 0.225f32)
+    let b2: f32 = -0.406f32 / 0.225f32
+
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let st = stride.to_u64()
+
+    // Fast path: 1:1 dimensions with no padding.
+    if det_w == src_w && det_h == src_h && eff_w == src_w && eff_h == src_h {
+        let p1 = plane
+        let p2 = plane * 2u64
+        for y in 0u64..dh {
+            let row_off = y * st
+            let dst_row = y * dw
+            for x in 0u64..dw {
+                let s = row_off + x * 4u64
+                let d = dst_row + x
+                tensor[d] = bgra[s].to_f32() * a0 + b0
+                tensor[p1 + d] = bgra[s + 1u64].to_f32() * a1 + b1
+                tensor[p2 + d] = bgra[s + 2u64].to_f32() * a2 + b2
+            }
+        }
+        return ai.ocr_prepost.DetInput { tensor: move tensor, det_w, det_h, eff_w, eff_h }
+    }
+
+    // Precompute horizontal bilinear interpolation table.
+    let scale_x = eff_w.to_f32() / det_w.to_f32()
+    let scale_y = eff_h.to_f32() / det_h.to_f32()
+    let max_ex = (eff_w - 1u32).to_f32()
+    let max_ey = (eff_h - 1u32).to_f32()
+
+    let x0_tab: Vec<u64> = Vec.with_capacity(dw)
+    let x1_tab: Vec<u64> = Vec.with_capacity(dw)
+    let wx_tab: Vec<f32> = Vec.with_capacity(dw)
+    for dx in 0u64..dw {
+        let sx = (dx.to_f32() + 0.5f32) * scale_x - 0.5f32
+        let clamped = std.f32.clamp(sx, 0.0f32, max_ex)
+        let ix0 = std.f32.floor(clamped).to_u64()
+        let ix1 = if ix0 + 1u64 < eff_w.to_u64() { ix0 + 1u64 } else { ix0 }
+        let fx = clamped - ix0.to_f32()
+        x0_tab.push(ix0)
+        x1_tab.push(ix1)
+        wx_tab.push(fx)
+    }
+
+    let p1 = plane
+    let p2 = plane * 2u64
+
+    for dy in 0u64..dh {
+        let sy = (dy.to_f32() + 0.5f32) * scale_y - 0.5f32
+        let clamped_y = std.f32.clamp(sy, 0.0f32, max_ey)
+        let iy0 = std.f32.floor(clamped_y).to_u64()
+        let iy1 = if iy0 + 1u64 < eff_h.to_u64() { iy0 + 1u64 } else { iy0 }
+        let fy = clamped_y - iy0.to_f32()
+        let iy0_ok = iy0 < sh
+        let iy1_ok = iy1 < sh
+        let r0 = iy0 * st
+        let r1 = iy1 * st
+        let dst_row = dy * dw
+
+        for dx in 0u64..dw {
+            let ix0 = x0_tab[dx]
+            let ix1 = x1_tab[dx]
+            let fx = wx_tab[dx]
+            let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+            let w10 = fx * (1.0f32 - fy)
+            let w01 = (1.0f32 - fx) * fy
+            let w11 = fx * fy
+
+            let b_val: f32 = 0.0
+            let g_val: f32 = 0.0
+            let r_val: f32 = 0.0
+
+            if iy0_ok && ix0 < sw {
+                let o = r0 + ix0 * 4u64
+                b_val += bgra[o].to_f32() * w00
+                g_val += bgra[o + 1u64].to_f32() * w00
+                r_val += bgra[o + 2u64].to_f32() * w00
+            }
+            if iy0_ok && ix1 < sw {
+                let o = r0 + ix1 * 4u64
+                b_val += bgra[o].to_f32() * w10
+                g_val += bgra[o + 1u64].to_f32() * w10
+                r_val += bgra[o + 2u64].to_f32() * w10
+            }
+            if iy1_ok && ix0 < sw {
+                let o = r1 + ix0 * 4u64
+                b_val += bgra[o].to_f32() * w01
+                g_val += bgra[o + 1u64].to_f32() * w01
+                r_val += bgra[o + 2u64].to_f32() * w01
+            }
+            if iy1_ok && ix1 < sw {
+                let o = r1 + ix1 * 4u64
+                b_val += bgra[o].to_f32() * w11
+                g_val += bgra[o + 1u64].to_f32() * w11
+                r_val += bgra[o + 2u64].to_f32() * w11
+            }
+
+            let d = dst_row + dx
+            tensor[d] = b_val * a0 + b0
+            tensor[p1 + d] = g_val * a1 + b1
+            tensor[p2 + d] = r_val * a2 + b2
+        }
+    }
+
+    ai.ocr_prepost.DetInput { tensor: move tensor, det_w, det_h, eff_w, eff_h }
+}
+
+// --- Geometry helpers for DBNet post-processing (Convex Hull + Rotating Calipers MinAreaRect) ---
+
+@derive(Copy)
+priv struct MinRect {
+    cx: f32
+    cy: f32
+    ux: f32
+    uy: f32
+    rw: f32
+    rh: f32
+}
+
+priv fn cross2d(o: ai.ocr_prepost.Point2f, a: ai.ocr_prepost.Point2f, b: ai.ocr_prepost.Point2f) -> f32 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+priv fn cmp_pt(a: ai.ocr_prepost.Point2f, b: ai.ocr_prepost.Point2f) -> Ordering {
+    if a.x < b.x { return .Less }
+    if a.x > b.x { return .Greater }
+    if a.y < b.y { return .Less }
+    if a.y > b.y { return .Greater }
+    .Equal
+}
+
+/// Andrew's monotone chain 2D convex hull in O(n log n).
+priv fn convex_hull(pts_in: [ai.ocr_prepost.Point2f]) -> Vec<ai.ocr_prepost.Point2f> {
+    let n = pts_in.len()
+    if n <= 2u64 {
+        let out: Vec<ai.ocr_prepost.Point2f> = []
+        for i in 0u64..n { out.push(pts_in[i]) }
+        return out
+    }
+    let pts: Vec<ai.ocr_prepost.Point2f> = Vec.with_capacity(n)
+    for i in 0u64..n { pts.push(pts_in[i]) }
+    pts.sort_by { a, b => cmp_pt(a, b) }
+
+    let lower: Vec<ai.ocr_prepost.Point2f> = []
+    for i in 0u64..n {
+        let p = pts[i]
+        while lower.len() >= 2u64 {
+            let l = lower.len()
+            if cross2d(lower[l - 2u64], lower[l - 1u64], p) <= 0.0f32 {
+                let _ = lower.pop() ?? p
+            } else {
+                break
+            }
+        }
+        lower.push(p)
+    }
+
+    let upper: Vec<ai.ocr_prepost.Point2f> = []
+    let ri = n
+    while ri > 0u64 {
+        ri -= 1u64
+        let p = pts[ri]
+        while upper.len() >= 2u64 {
+            let l = upper.len()
+            if cross2d(upper[l - 2u64], upper[l - 1u64], p) <= 0.0f32 {
+                let _ = upper.pop() ?? p
+            } else {
+                break
+            }
+        }
+        upper.push(p)
+    }
+
+    // Remove duplicate endpoints.
+    if lower.len() > 0u64 { let _ = lower.pop() ?? pts[0u64] }
+    if upper.len() > 0u64 { let _ = upper.pop() ?? pts[0u64] }
+
+    for i in 0u64..upper.len() {
+        lower.push(upper[i])
+    }
+    lower
+}
+
+/// Minimum-area enclosing rectangle of a convex hull via edge-aligned caliper projection.
+priv fn min_area_rect(hull: [ai.ocr_prepost.Point2f]) -> Option<MinRect> {
+    let n = hull.len()
+    if n < 3u64 {
+        return .None
+    }
+
+    let best_area = std.f32.INFINITY
+    let best = MinRect { cx: 0.0, cy: 0.0, ux: 1.0, uy: 0.0, rw: 0.0, rh: 0.0 }
+    let found = false
+
+    for i in 0u64..n {
+        let p1 = hull[i]
+        let p2 = hull[(i + 1u64) % n]
+        let ex = p2.x - p1.x
+        let ey = p2.y - p1.y
+        let elen = std.f32.hypot(ex, ey)
+        if elen <= 1e-6f32 {
+            continue
+        }
+        let ux = ex / elen
+        let uy = ey / elen
+        let vx = -uy
+        let vy = ux
+
+        let min_u = std.f32.INFINITY
+        let max_u = std.f32.NEG_INFINITY
+        let min_v = std.f32.INFINITY
+        let max_v = std.f32.NEG_INFINITY
+
+        for j in 0u64..n {
+            let q = hull[j]
+            let pu = q.x * ux + q.y * uy
+            let pv = q.x * vx + q.y * vy
+            if pu < min_u { min_u = pu }
+            if pu > max_u { max_u = pu }
+            if pv < min_v { min_v = pv }
+            if pv > max_v { max_v = pv }
+        }
+
+        let rw = max_u - min_u
+        let rh = max_v - min_v
+        let area = rw * rh
+        if area < best_area {
+            best_area = area
+            let cu = (min_u + max_u) * 0.5f32
+            let cv = (min_v + max_v) * 0.5f32
+            let cx = cu * ux + cv * vx
+            let cy = cu * uy + cv * vy
+            best = MinRect { cx, cy, ux, uy, rw, rh }
+            found = true
+        }
+    }
+
+    if !found { return .None }
+    .Some(best)
+}
+
+/// Computes the 4 corners of a MinRect ordered [TL, TR, BR, BL] matching PaddleX `get_mini_boxes`.
+priv fn rect_ordered_corners(r: MinRect) -> [ai.ocr_prepost.Point2f; 4] {
+    let hw = r.rw * 0.5f32
+    let hh = r.rh * 0.5f32
+    let vx = -r.uy
+    let vy = r.ux
+
+    let pts: Vec<ai.ocr_prepost.Point2f> = [
+        ai.ocr_prepost.Point2f { x: r.cx - hw * r.ux - hh * vx, y: r.cy - hw * r.uy - hh * vy },
+        ai.ocr_prepost.Point2f { x: r.cx + hw * r.ux - hh * vx, y: r.cy + hw * r.uy - hh * vy },
+        ai.ocr_prepost.Point2f { x: r.cx + hw * r.ux + hh * vx, y: r.cy + hw * r.uy + hh * vy },
+        ai.ocr_prepost.Point2f { x: r.cx - hw * r.ux + hh * vx, y: r.cy - hw * r.uy + hh * vy },
+    ]
+
+    // Sort by x ascending, then split left pair (top/bottom) and right pair (top/bottom).
+    pts.sort_by { a, b => cmp_pt(a, b) }
+
+    let i1: u64 = if pts[1u64].y > pts[0u64].y { 0u64 } else { 1u64 }
+    let i4: u64 = if pts[1u64].y > pts[0u64].y { 1u64 } else { 0u64 }
+    let i2: u64 = if pts[3u64].y > pts[2u64].y { 2u64 } else { 3u64 }
+    let i3: u64 = if pts[3u64].y > pts[2u64].y { 3u64 } else { 2u64 }
+
+    [pts[i1], pts[i2], pts[i3], pts[i4]]
+}
+
+/// Fast exact mean probability score inside a MinRect on the DBNet heatmap.
+@overflow(wrap)
+priv fn score_min_rect(prob_map: [f32], w: u32, h: u32, r: MinRect) -> f32 {
+    let corners = rect_ordered_corners(r)
+    let min_xf = corners[0u64].x
+    let max_xf = corners[0u64].x
+    let min_yf = corners[0u64].y
+    let max_yf = corners[0u64].y
+    for i in 1u64..4u64 {
+        let p = corners[i]
+        if p.x < min_xf { min_xf = p.x }
+        if p.x > max_xf { max_xf = p.x }
+        if p.y < min_yf { min_yf = p.y }
+        if p.y > max_yf { max_yf = p.y }
+    }
+
+    let max_w_f = (w - 1u32).to_f32()
+    let max_h_f = (h - 1u32).to_f32()
+    let sx = std.f32.clamp(std.f32.floor(min_xf), 0.0f32, max_w_f).to_u64()
+    let ex = std.f32.clamp(std.f32.ceil(max_xf), 0.0f32, max_w_f).to_u64()
+    let sy = std.f32.clamp(std.f32.floor(min_yf), 0.0f32, max_h_f).to_u64()
+    let ey = std.f32.clamp(std.f32.ceil(max_yf), 0.0f32, max_h_f).to_u64()
+
+    let wu = w.to_u64()
+    let sum: f32 = 0.0
+    let count: u64 = 0
+
+    // Fast path for axis-aligned rectangles (most desktop screen text).
+    if std.f32.abs(r.uy) < 1e-4f32 || std.f32.abs(r.ux) < 1e-4f32 {
+        for y in sy..=ey {
+            let row = y * wu
+            for x in sx..=ex {
+                sum += prob_map[row + x]
+                count += 1u64
+            }
+        }
+    } else {
+        let hw = r.rw * 0.5f32 + 0.5f32
+        let hh = r.rh * 0.5f32 + 0.5f32
+        let vx = -r.uy
+        let vy = r.ux
+        for y in sy..=ey {
+            let py = y.to_f32() + 0.5f32 - r.cy
+            let row = y * wu
+            for x in sx..=ex {
+                let px = x.to_f32() + 0.5f32 - r.cx
+                let du = std.f32.abs(px * r.ux + py * r.uy)
+                let dv = std.f32.abs(px * vx + py * vy)
+                if du <= hw && dv <= hh {
+                    sum += prob_map[row + x]
+                    count += 1u64
+                }
+            }
+        }
+    }
+
+    if count == 0u64 { return 0.0f32 }
+    sum / count.to_f32()
+}
+
+/// DBNet detection post-processing: threshold -> 8-connected components -> MinAreaRect ->
+/// box score filter -> exact unclip -> scale back to original image coordinates.
+@overflow(wrap)
+pub fn db_postprocess(
+    prob_map: [f32],
+    det_w: u32,
+    det_h: u32,
+    eff_w: u32,
+    eff_h: u32,
+    src_w: u32,
+    src_h: u32,
+    score_thresh: f32,
+    box_thresh: f32,
+    unclip_ratio: f32,
+    max_candidates: u32,
+) -> Vec<ai.ocr_prepost.DetBox> {
+    let boxes: Vec<ai.ocr_prepost.DetBox> = []
+    if det_w == 0u32 || det_h == 0u32 {
+        return boxes
+    }
+    let dw = det_w.to_u64()
+    let dh = det_h.to_u64()
+    let n_pix = dw * dh
+    if prob_map.len() < n_pix {
+        return boxes
+    }
+
+    // 1. Threshold probability map into binary mask (0 = bg, 1 = unvisited fg, 2 = visited fg).
+    let mask: Vec<u8> = Vec.with_capacity(n_pix)
+    for i in 0u64..n_pix {
+        if prob_map[i] > score_thresh {
+            mask.push(1u8)
+        } else {
+            mask.push(0u8)
+        }
+    }
+
+    let queue: Vec<u32> = Vec.with_capacity(1024u64)
+    let boundary: Vec<ai.ocr_prepost.Point2f> = Vec.with_capacity(256u64)
+
+    let scale_x = eff_w.to_f32() / det_w.to_f32()
+    let scale_y = eff_h.to_f32() / det_h.to_f32()
+    let clamp_w = src_w.to_f32()
+    let clamp_h = src_h.to_f32()
+
+    let candidates: u32 = 0
+
+    // 2. Iterative 8-connected component BFS extraction.
+    for sy in 0u64..dh {
+        if candidates >= max_candidates { break }
+        let row_off = sy * dw
+        for sx in 0u64..dw {
+            if candidates >= max_candidates { break }
+            let seed = row_off + sx
+            if mask[seed] != 1u8 {
+                continue
+            }
+
+            candidates += 1u32
+            queue.clear()
+            boundary.clear()
+
+            mask[seed] = 2u8
+            queue.push(seed.to_u32())
+
+            let min_x = sx
+            let max_x = sx
+            let min_y = sy
+            let max_y = sy
+            let head: u64 = 0
+
+            while head < queue.len() {
+                let cur = queue[head].to_u64()
+                head += 1u64
+                let cy = cur / dw
+                let cx = cur - cy * dw
+
+                if cx < min_x { min_x = cx }
+                if cx > max_x { max_x = cx }
+                if cy < min_y { min_y = cy }
+                if cy > max_y { max_y = cy }
+
+                // Check 4-neighbors to detect boundary pixels cleanly.
+                let is_edge = cx == 0u64 || cx + 1u64 == dw || cy == 0u64 || cy + 1u64 == dh
+                if !is_edge {
+                    if mask[cur - 1u64] == 0u8
+                        || mask[cur + 1u64] == 0u8
+                        || mask[cur - dw] == 0u8
+                        || mask[cur + dw] == 0u8
+                    {
+                        is_edge = true
+                    }
+                }
+                if is_edge {
+                    boundary.push(ai.ocr_prepost.Point2f { x: cx.to_f32(), y: cy.to_f32() })
+                }
+
+                // Expand 8-connected neighbors.
+                let ny0 = if cy > 0u64 { cy - 1u64 } else { 0u64 }
+                let ny1 = if cy + 1u64 < dh { cy + 1u64 } else { dh - 1u64 }
+                let nx0 = if cx > 0u64 { cx - 1u64 } else { 0u64 }
+                let nx1 = if cx + 1u64 < dw { cx + 1u64 } else { dw - 1u64 }
+
+                for ny in ny0..=ny1 {
+                    let nrow = ny * dw
+                    for nx in nx0..=nx1 {
+                        let ni = nrow + nx
+                        if mask[ni] == 1u8 {
+                            mask[ni] = 2u8
+                            queue.push(ni.to_u32())
+                        }
+                    }
+                }
+            }
+
+            // Quick reject tiny noise blobs.
+            let bw = max_x - min_x + 1u64
+            let bh = max_y - min_y + 1u64
+            if queue.len() < 9u64 || (bw < 3u64 && bh < 3u64) {
+                continue
+            }
+
+            // Compute convex hull + minimum-area enclosing rectangle.
+            let hull = convex_hull(boundary)
+            let .Some(rect) = min_area_rect(hull) else { continue }
+
+            let min_side = std.f32.min(rect.rw, rect.rh)
+            if min_side < ai.ocr_prepost.DET_MIN_SIZE {
+                continue
+            }
+
+            // Score candidate against raw probability heatmap.
+            let score = score_min_rect(prob_map, det_w, det_h, rect)
+            if score < box_thresh {
+                continue
+            }
+
+            // Exact Vatti-equivalent unclip for a rectangle:
+            // inflating a rectangle outward by delta = (area * unclip_ratio) / perimeter
+            // expands width and height by 2 * delta with identical center & axes.
+            let perim = 2.0f32 * (rect.rw + rect.rh)
+            if perim <= 1e-5f32 {
+                continue
+            }
+            let delta = (rect.rw * rect.rh * unclip_ratio) / perim
+            let expanded = MinRect {
+                cx: rect.cx,
+                cy: rect.cy,
+                ux: rect.ux,
+                uy: rect.uy,
+                rw: rect.rw + 2.0f32 * delta,
+                rh: rect.rh + 2.0f32 * delta,
+            }
+            let exp_min_side = std.f32.min(expanded.rw, expanded.rh)
+            if exp_min_side < ai.ocr_prepost.DET_MIN_SIZE + 2.0f32 {
+                continue
+            }
+
+            let corners = rect_ordered_corners(expanded)
+            let p0 = ai.ocr_prepost.Point2f {
+                x: std.f32.clamp(std.f32.round(corners[0u64].x * scale_x), 0.0f32, clamp_w),
+                y: std.f32.clamp(std.f32.round(corners[0u64].y * scale_y), 0.0f32, clamp_h),
+            }
+            let p1 = ai.ocr_prepost.Point2f {
+                x: std.f32.clamp(std.f32.round(corners[1u64].x * scale_x), 0.0f32, clamp_w),
+                y: std.f32.clamp(std.f32.round(corners[1u64].y * scale_y), 0.0f32, clamp_h),
+            }
+            let p2 = ai.ocr_prepost.Point2f {
+                x: std.f32.clamp(std.f32.round(corners[2u64].x * scale_x), 0.0f32, clamp_w),
+                y: std.f32.clamp(std.f32.round(corners[2u64].y * scale_y), 0.0f32, clamp_h),
+            }
+            let p3 = ai.ocr_prepost.Point2f {
+                x: std.f32.clamp(std.f32.round(corners[3u64].x * scale_x), 0.0f32, clamp_w),
+                y: std.f32.clamp(std.f32.round(corners[3u64].y * scale_y), 0.0f32, clamp_h),
+            }
+            boxes.push(ai.ocr_prepost.DetBox { p0, p1, p2, p3, score })
+        }
+    }
+
+    boxes
+}
+
+// --- Recognition Pre-processing: fused crop + rotate + resize(H=48) + BGR [-1, 1] CHW ---
+
+priv fn pt_dist(a: ai.ocr_prepost.Point2f, b: ai.ocr_prepost.Point2f) -> f32 {
+    std.f32.hypot(a.x - b.x, a.y - b.y)
+}
+
+/// Computes oriented crop dimensions (w, h) after automatic 90-degree vertical-text rotation.
+pub fn box_oriented_dims(b: ai.ocr_prepost.DetBox) -> (f32, f32, bool) {
+    let w1 = pt_dist(b.p0, b.p1)
+    let w2 = pt_dist(b.p2, b.p3)
+    let h1 = pt_dist(b.p0, b.p3)
+    let h2 = pt_dist(b.p1, b.p2)
+    let cw = std.f32.max(std.f32.max(w1, w2), 1.0f32)
+    let ch = std.f32.max(std.f32.max(h1, h2), 1.0f32)
+    if ch >= cw * 1.5f32 {
+        (ch, cw, true)
+    } else {
+        (cw, ch, false)
+    }
+}
+
+/// Fused crop + vertical rotation + bilinear resize to height 48 + BGR `(v/255 - 0.5)/0.5` normalization.
+/// Directly reads source BGRA8 pixels into a zero-padded `[batch, 3, 48, tensor_w]` float32 tensor.
+@overflow(wrap)
+pub fn prepare_rec_batch(
+    bgra: [u8],
+    src_w: u32,
+    src_h: u32,
+    stride: u32,
+    boxes: [ai.ocr_prepost.DetBox],
+    indices: [u64],
+) -> ai.ocr_prepost.RecBatchInput {
+    let batch_n = indices.len()
+    let rec_h = ai.ocr_prepost.REC_IMG_H
+    if batch_n == 0u64 || src_w == 0u32 || src_h == 0u32 {
+        return ai.ocr_prepost.RecBatchInput { tensor: [], batch_size: 0u32, height: rec_h, width: 0u32 }
+    }
+    let base_ratio = ai.ocr_prepost.REC_BASE_W.to_f32() / rec_h.to_f32()
+
+    let max_wh_ratio = base_ratio
+    let resized_ws: Vec<u32> = Vec.with_capacity(batch_n)
+    let rotated_flags: Vec<bool> = Vec.with_capacity(batch_n)
+
+    for bi in 0u64..batch_n {
+        let b = boxes[indices[bi]]
+        let (ow, oh, rot) = ai.ocr_prepost.box_oriented_dims(b)
+        let r = ow / oh
+        if r > max_wh_ratio { max_wh_ratio = r }
+        let rw_f = std.f32.ceil(rec_h.to_f32() * r)
+        let rw = std.f32.clamp(rw_f, 1.0f32, ai.ocr_prepost.REC_MAX_IMG_W.to_f32()).to_u32()
+        resized_ws.push(rw)
+        rotated_flags.push(rot)
+    }
+
+    let tensor_w_raw = (rec_h.to_f32() * max_wh_ratio).to_u32()
+    let tensor_w = if tensor_w_raw > ai.ocr_prepost.REC_MAX_IMG_W {
+        ai.ocr_prepost.REC_MAX_IMG_W
+    } else if tensor_w_raw < 1u32 {
+        1u32
+    } else {
+        tensor_w_raw
+    }
+
+    let rh_u = rec_h.to_u64()
+    let tw_u = tensor_w.to_u64()
+    let plane = rh_u * tw_u
+    let img_stride = 3u64 * plane
+    let total = batch_n * img_stride
+
+    let tensor: Vec<f32> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        tensor.push(0.0f32)
+    }
+
+    let sw_i = src_w.to_i32()
+    let sh_i = src_h.to_i32()
+    let max_sx = (src_w - 1u32).to_f32()
+    let max_sy = (src_h - 1u32).to_f32()
+    let st = stride.to_u64()
+
+    for bi in 0u64..batch_n {
+        let b = boxes[indices[bi]]
+        let rw = resized_ws[bi]
+        if rw > tensor_w { rw = tensor_w }
+        let rw_u = rw.to_u64()
+        let rot = rotated_flags[bi]
+
+        let base_off = bi * img_stride
+        let p0_off = base_off
+        let p1_off = base_off + plane
+        let p2_off = base_off + plane * 2u64
+
+        let inv_w = 1.0f32 / rw.to_f32()
+        let inv_h = 1.0f32 / rec_h.to_f32()
+
+        for dy in 0u64..rh_u {
+            let v_out = (dy.to_f32() + 0.5f32) * inv_h
+            let row_off = dy * tw_u
+            for dx in 0u64..rw_u {
+                let u_out = (dx.to_f32() + 0.5f32) * inv_w
+
+                // Exact 270-degree CCW rotation when vertical text box is detected.
+                let u = if rot { 1.0f32 - v_out } else { u_out }
+                let v = if rot { u_out } else { v_out }
+
+                // Bilinear quad mapping (exact affine map for all axis-aligned & rotated rectangles).
+                let top_x = b.p0.x + (b.p1.x - b.p0.x) * u
+                let top_y = b.p0.y + (b.p1.y - b.p0.y) * u
+                let bot_x = b.p3.x + (b.p2.x - b.p3.x) * u
+                let bot_y = b.p3.y + (b.p2.y - b.p3.y) * u
+
+                let sx = std.f32.clamp(top_x + (bot_x - top_x) * v - 0.5f32, 0.0f32, max_sx)
+                let sy = std.f32.clamp(top_y + (bot_y - top_y) * v - 0.5f32, 0.0f32, max_sy)
+
+                let ix0 = std.f32.floor(sx).to_i32()
+                let iy0 = std.f32.floor(sy).to_i32()
+                let ix1 = if ix0 + 1i32 < sw_i { ix0 + 1i32 } else { ix0 }
+                let iy1 = if iy0 + 1i32 < sh_i { iy0 + 1i32 } else { iy0 }
+                let fx = sx - ix0.to_f32()
+                let fy = sy - iy0.to_f32()
+
+                let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+                let w10 = fx * (1.0f32 - fy)
+                let w01 = (1.0f32 - fx) * fy
+                let w11 = fx * fy
+
+                let r0 = iy0.to_u64() * st
+                let r1 = iy1.to_u64() * st
+                let c0 = ix0.to_u64() * 4u64
+                let c1 = ix1.to_u64() * 4u64
+
+                let o00 = r0 + c0
+                let o10 = r0 + c1
+                let o01 = r1 + c0
+                let o11 = r1 + c1
+
+                let bv = bgra[o00].to_f32() * w00
+                    + bgra[o10].to_f32() * w10
+                    + bgra[o01].to_f32() * w01
+                    + bgra[o11].to_f32() * w11
+                let gv = bgra[o00 + 1u64].to_f32() * w00
+                    + bgra[o10 + 1u64].to_f32() * w10
+                    + bgra[o01 + 1u64].to_f32() * w01
+                    + bgra[o11 + 1u64].to_f32() * w11
+                let rv = bgra[o00 + 2u64].to_f32() * w00
+                    + bgra[o10 + 2u64].to_f32() * w10
+                    + bgra[o01 + 2u64].to_f32() * w01
+                    + bgra[o11 + 2u64].to_f32() * w11
+
+                // PaddleOCR CRNN/SVTR normalization: `(v / 255.0 - 0.5) / 0.5` in BGR order.
+                let d = row_off + dx
+                tensor[p0_off + d] = (bv / 255.0f32 - 0.5f32) / 0.5f32
+                tensor[p1_off + d] = (gv / 255.0f32 - 0.5f32) / 0.5f32
+                tensor[p2_off + d] = (rv / 255.0f32 - 0.5f32) / 0.5f32
+            }
+        }
+    }
+
+    ai.ocr_prepost.RecBatchInput {
+        tensor: move tensor,
+        batch_size: batch_n.to_u32(),
+        height: rec_h,
+        width: tensor_w,
+    }
+}
+
+// --- Dictionary & SIMD-accelerated CTC Decoding ---
+
+/// Loads a PaddleOCR UTF-8 character dictionary (blank at index 0, lines at 1..=N, trailing space at N+1).
+pub fn CharDict.from_text(content: str) -> ai.ocr_prepost.CharDict {
+    let entries: Vec<str> = [""]
+    let lines = content.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        // Strip trailing CR in case of CRLF files.
+        let n = line.len()
+        if n > 0u64 && line.byte(n - 1u64) == 13u8 {
+            entries.push(line[0u64..(n - 1u64)].clone())
+        } else {
+            entries.push(line.clone())
+        }
+    }
+    // PaddleOCR `use_space_char = true` appends space after dictionary entries.
+    entries.push(" ")
+    ai.ocr_prepost.CharDict { entries: move entries }
+}
+
+/// SIMD-accelerated argmax over `logits[start .. start + len]` (8-wide AVX2 `std.simd.f32x8`).
+@overflow(wrap)
+pub fn argmax_f32_slice(logits: [f32], start: u64, len: u64) -> (u64, f32) {
+    if len == 0u64 {
+        return (0u64, 0.0f32)
+    }
+
+    // Pass 1: branchless 8-wide SIMD max reduction.
+    let acc = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let i: u64 = 0
+    while i + 8u64 <= len {
+        let v = std.simd.f32x8.load_slice(logits, start + i)
+        acc = std.simd.f32x8.max(acc, v)
+        i += 8u64
+    }
+    let best_val = std.simd.f32x8.reduce_max(acc)
+    while i < len {
+        let v = logits[start + i]
+        if v > best_val { best_val = v }
+        i += 1u64
+    }
+
+    // Pass 2: locate first matching index (returns 0 / CTC blank on uniform/zero ties and exits early on blanks).
+    let j: u64 = 0
+    while j + 8u64 <= len {
+        let v = std.simd.f32x8.load_slice(logits, start + j)
+        if std.simd.f32x8.reduce_max(v) >= best_val {
+            for k in 0u64..8u64 {
+                if logits[start + j + k] >= best_val {
+                    return (j + k, best_val)
+                }
+            }
+        }
+        j += 8u64
+    }
+    while j < len {
+        if logits[start + j] >= best_val {
+            return (j, best_val)
+        }
+        j += 1u64
+    }
+    (0u64, best_val)
+}
+
+/// Decodes a `[batch_size, seq_len, vocab_size]` CTC output tensor using `dict`.
+@overflow(wrap)
+pub fn ctc_decode_batch(
+    logits: [f32],
+    batch_size: u64,
+    seq_len: u64,
+    vocab_size: u64,
+    dict: ai.ocr_prepost.CharDict,
+) -> Vec<ai.ocr_prepost.DecodedLine> {
+    let results: Vec<ai.ocr_prepost.DecodedLine> = Vec.with_capacity(batch_size)
+    let dict_len = dict.entries.len()
+    let batch_stride = seq_len * vocab_size
+
+    for b in 0u64..batch_size {
+        let text: str = ""
+        let prob_sum: f32 = 0.0
+        let count: u64 = 0
+        let prev_idx: u64 = 0
+        let b_off = b * batch_stride
+
+        for t in 0u64..seq_len {
+            let (idx, prob) = ai.ocr_prepost.argmax_f32_slice(logits, b_off + t * vocab_size, vocab_size)
+            if idx != 0u64 && idx != prev_idx && idx < dict_len {
+                text.push(dict.entries[idx])
+                prob_sum += prob
+                count += 1u64
+            }
+            prev_idx = idx
+        }
+
+        let conf: f32 = if count > 0u64 { prob_sum / count.to_f32() } else { 0.0f32 }
+        results.push(ai.ocr_prepost.DecodedLine { text: move text, confidence: conf })
+    }
+    results
+}
+
+/// Decodes compact per-timestep argmax `(indices, probs)` of shape `[batch_size, seq_len]` using `dict`.
+@overflow(wrap)
+pub fn ctc_decode_argmax_batch(
+    indices: [u32],
+    probs: [f32],
+    batch_size: u64,
+    seq_len: u64,
+    dict: ai.ocr_prepost.CharDict,
+) -> Vec<ai.ocr_prepost.DecodedLine> {
+    let results: Vec<ai.ocr_prepost.DecodedLine> = Vec.with_capacity(batch_size)
+    let dict_len = dict.entries.len()
+
+    for b in 0u64..batch_size {
+        let text: str = ""
+        let prob_sum: f32 = 0.0
+        let count: u64 = 0
+        let prev_idx: u64 = 0
+        let b_off = b * seq_len
+
+        for t in 0u64..seq_len {
+            let idx = indices[b_off + t].to_u64()
+            let prob = probs[b_off + t]
+            if idx != 0u64 && idx != prev_idx && idx < dict_len {
+                text.push(dict.entries[idx])
+                prob_sum += prob
+                count += 1u64
+            }
+            prev_idx = idx
+        }
+
+        let conf: f32 = if count > 0u64 { prob_sum / count.to_f32() } else { 0.0f32 }
+        results.push(ai.ocr_prepost.DecodedLine { text: move text, confidence: conf })
+    }
+    results
+}
+
+test "ocr align32 and compute_det_dims" {
+    assert ai.ocr_prepost.align32(1u32) == 32u32
+    assert ai.ocr_prepost.align32(64u32) == 64u32
+    assert ai.ocr_prepost.align32(65u32) == 96u32
+
+    let (dw, dh, ew, eh) = ai.ocr_prepost.compute_det_dims(1200u32, 600u32, 960u32, 4000u32)
+    assert dw == 960u32
+    assert dh == 480u32
+    assert ew == 1200u32
+    assert eh == 600u32
+
+    // Small image (< 64 sum) pads effective dims to at least 32.
+    let (dw2, dh2, ew2, eh2) = ai.ocr_prepost.compute_det_dims(20u32, 16u32, 960u32, 4000u32)
+    assert dw2 == 32u32 && dh2 == 32u32 && ew2 == 32u32 && eh2 == 32u32
+}
+
+test "ocr ctc decode collapses blanks and duplicates" {
+    let dict = ai.ocr_prepost.CharDict.from_text("a\nb\nc\n")
+    // Index 0 = blank, 1 = "a", 2 = "b", 3 = "c", 4 = " "
+    assert dict.entries.len() == 5u64
+    assert dict.entries[1u64] == "a"
+    assert dict.entries[4u64] == " "
+
+    // Sequence of 7 timesteps, vocab 5: [0, 1, 1, 0, 1, 2, 2] -> "aab"
+    let winners: [u64; 7] = [0u64, 1u64, 1u64, 0u64, 1u64, 2u64, 2u64]
+    let probs: [f32; 7] = [0.9f32, 0.8f32, 0.7f32, 0.6f32, 0.5f32, 0.4f32, 0.3f32]
+    let logits: Vec<f32> = []
+    for t in 0u64..7u64 {
+        for v in 0u64..5u64 {
+            if v == winners[t] {
+                logits.push(probs[t])
+            } else {
+                logits.push(-10.0f32)
+            }
+        }
+    }
+
+    let decoded = ai.ocr_prepost.ctc_decode_batch(logits, 1u64, 7u64, 5u64, dict)
+    assert decoded.len() == 1u64
+    assert decoded[0u64].text == "aab"
+    let expected_conf = (0.8f32 + 0.5f32 + 0.4f32) / 3.0f32
+    assert std.f32.abs(decoded[0u64].confidence - expected_conf) < 1e-4f32
+
+    // Uniform / all-zero logits must tie-break to index 0 (CTC blank -> ""), not trailing space.
+    let zeros: Vec<f32> = Vec.with_capacity(4u64 * 10u64)
+    for _ in 0u64..(4u64 * 10u64) { zeros.push(0.0f32) }
+    let (zi, zv) = ai.ocr_prepost.argmax_f32_slice(zeros, 0u64, 10u64)
+    assert zi == 0u64 && zv == 0.0f32
+    let blank_decoded = ai.ocr_prepost.ctc_decode_batch(zeros, 1u64, 4u64, 10u64, dict)
+    assert blank_decoded.len() == 1u64
+    assert blank_decoded[0u64].text == ""
+}
+
+test "ocr db_postprocess detects synthetic text box" {
+    let w: u32 = 64
+    let h: u32 = 64
+    let map: Vec<f32> = Vec.with_capacity(64u64 * 64u64)
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            if x >= 10u64 && x <= 50u64 && y >= 20u64 && y <= 32u64 {
+                map.push(0.92f32)
+            } else {
+                map.push(0.01f32)
+            }
+        }
+    }
+    let boxes = ai.ocr_prepost.db_postprocess(
+        map,
+        w,
+        h,
+        w,
+        h,
+        w,
+        h,
+        ai.ocr_prepost.DET_SCORE_THRESH,
+        ai.ocr_prepost.DET_BOX_THRESH,
+        ai.ocr_prepost.DET_UNCLIP_RATIO,
+        ai.ocr_prepost.DET_MAX_CANDIDATES,
+    )
+    assert boxes.len() == 1u64
+    assert boxes[0u64].score > 0.8f32
+    assert boxes[0u64].p0.x < 10.0f32
+    assert boxes[0u64].p1.x > 50.0f32
+}

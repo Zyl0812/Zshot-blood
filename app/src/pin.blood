@@ -1,0 +1,2096 @@
+namespace app.pin
+
+// Multi-HWND PixPin-style pin windows: display, tear-free DeferWindowPos group
+// drag, exposed-edge hysteresis snapping (12px attach / 20px detach / Alt bypass),
+// seam confirm (✓), group close (✕), cursor-anchored wheel zoom (0.05..10.0,
+// min 24px side, subpixel PreciseRect), Ctrl+D detach, native Win32 RMB popup
+// menu, and inline cross-seam annotation editing with non-activating 12-item
+// PinToolbar + CJK IME + pixel-exact DirectWrite text flattening.
+
+priv const VK_BACK: i64 = 0x08
+priv const VK_RETURN: i64 = 0x0D
+priv const VK_ESCAPE: i64 = 0x1B
+priv const VK_DELETE: i64 = 0x2E
+priv const VK_C: i64 = 0x43
+priv const VK_D: i64 = 0x44
+priv const VK_E: i64 = 0x45
+priv const VK_S: i64 = 0x53
+priv const VK_Y: i64 = 0x59
+priv const VK_Z: i64 = 0x5A
+
+priv const MENU_COPY: u32 = 1
+priv const MENU_SAVE: u32 = 2
+priv const MENU_ANNOTATE: u32 = 3
+priv const MENU_FINISH_EDIT: u32 = 4
+priv const MENU_CANCEL_EDIT: u32 = 5
+priv const MENU_STITCH: u32 = 6
+priv const MENU_DETACH: u32 = 7
+priv const MENU_ACTUAL_SIZE: u32 = 8
+priv const MENU_CLOSE: u32 = 9
+priv const MENU_CLOSE_ALL: u32 = 10
+
+priv const SWALLOW_NONE: u32 = 0
+priv const SWALLOW_CLOSE: u32 = 1
+priv const SWALLOW_STITCH: u32 = 2
+
+pub enum PinAction {
+    None
+    Export {
+        bgra: Vec<u8>
+        width: i32
+        height: i32
+        save_file: bool
+        copy_clip: bool
+        save_as: bool
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PendingSnap {
+    target_id: u64 = 0
+    side: editor.pin_snap.Side = .Right
+}
+
+priv struct PinEntry {
+    id: u64 = 0
+    group: u64 = 0
+    win_handle: u64 = 0
+    hwnd: u64 = 0
+    img_id: u32 = 0
+    pixels: Vec<u8> = []
+    pixel_w: u32 = 1
+    pixel_h: u32 = 1
+    zoom: f32 = 1.0
+    client_rect: core.geom.IRect = core.geom.IRect {}
+    layout_rect: Option<editor.pin_snap.PreciseRect> = .None
+    dragging: bool = false
+    drag_off_x: i32 = 0
+    drag_off_y: i32 = 0
+    pending_snap: Option<app.pin.PendingSnap> = .None
+    edit_down: Option<core.geom.Point> = .None
+    hover_close: bool = false
+    hover_stitch: bool = false
+    swallow_btn: u32 = 0
+}
+
+priv struct PinGroupEdit {
+    group: u64 = 0
+    edit: editor.document.GroupEditState = editor.document.GroupEditState {}
+    toolbar_handle: u64 = 0
+    toolbar_hwnd: u64 = 0
+    toolbar_rect: core.geom.IRect = core.geom.IRect {}
+    visible_items: Vec<str> = []
+    hover_btn: i32 = -1
+    hover_swatch: i32 = -1
+    active_tile_id: u64 = 0
+}
+
+pub struct PinManager {
+    pub next_id: u64 = 1
+    priv pins: Vec<app.pin.PinEntry> = []
+    priv edits: Vec<app.pin.PinGroupEdit> = []
+    priv dl: native_render.DrawList = native_render.DrawList {}
+}
+
+pub fn PinManager.new() -> app.pin.PinManager {
+    app.pin.PinManager {
+        next_id: 1u64,
+        pins: [],
+        edits: [],
+        dl: native_render.DrawList.new(),
+    }
+}
+
+pub fn PinManager.count(pm: app.pin.PinManager) -> u64 {
+    pm.pins.len()
+}
+
+pub fn PinManager.owns_hwnd(pm: app.pin.PinManager, hwnd: u64) -> bool {
+    if hwnd == 0u64 {
+        return false
+    }
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].hwnd == hwnd {
+            return true
+        }
+    }
+    for i in 0u64..pm.edits.len() {
+        if pm.edits[i].toolbar_hwnd == hwnd {
+            return true
+        }
+    }
+    false
+}
+
+/// Opens a new borderless topmost pin window displaying `bgra` (`width x height`)
+/// at screen coordinates `(screen_x, screen_y)`. Returns the new pin ID (0 on error).
+pub fn PinManager.add_pin(
+    mut pm: app.pin.PinManager,
+    ren: u64,
+    bgra: Vec<u8>,
+    width: i32,
+    height: i32,
+    screen_x: i32,
+    screen_y: i32,
+) -> u64 needs { native_render.RenderSys } {
+    if width <= 0 || height <= 0 {
+        return 0u64
+    }
+    let w = width.to_u32()
+    let h = height.to_u32()
+    let stride = w * 4u32
+    let need = stride.to_u64() * h.to_u64()
+    if bgra.len() < need {
+        return 0u64
+    }
+
+    let opaque = editor.raster.repack_opaque(bgra.view_of(), w, h, stride)
+    let img_id = native_render.RenderSys.upload_image(ren, 0u32, opaque.view_of(), w, h)
+    if img_id == 0u32 {
+        return 0u64
+    }
+    let win_handle = native_render.RenderSys.pin_create(ren, screen_x, screen_y, width, height, 0i32)
+    if win_handle == 0u64 {
+        native_render.RenderSys.release_image(ren, img_id)
+        return 0u64
+    }
+    let hwnd = native_render.RenderSys.pin_hwnd(win_handle)
+    let id = pm.next_id
+    pm.next_id += 1u64
+
+    let entry = app.pin.PinEntry {
+        id,
+        group: id,
+        win_handle,
+        hwnd,
+        img_id,
+        pixels: opaque,
+        pixel_w: w,
+        pixel_h: h,
+        zoom: 1.0,
+        client_rect: core.geom.IRect { x: screen_x, y: screen_y, w: width, h: height },
+        layout_rect: .None,
+        dragging: false,
+        drag_off_x: 0,
+        drag_off_y: 0,
+        pending_snap: .None,
+        edit_down: .None,
+        hover_close: false,
+        hover_stitch: false,
+        swallow_btn: SWALLOW_NONE,
+    }
+    let idx = pm.pins.len()
+    pm.pins.push(move entry)
+    render_pin(mut pm, ren, idx)
+    id
+}
+
+/// Closes every open pin window and any active pin edit toolbars.
+pub fn PinManager.close_all(mut pm: app.pin.PinManager, ren: u64) needs { native_render.RenderSys } {
+    for i in 0u64..pm.edits.len() {
+        let th = pm.edits[i].toolbar_handle
+        if th != 0u64 {
+            native_render.RenderSys.pin_destroy(ren, th)
+        }
+    }
+    pm.edits.clear()
+
+    for i in 0u64..pm.pins.len() {
+        let wh = pm.pins[i].win_handle
+        let iid = pm.pins[i].img_id
+        if wh != 0u64 {
+            native_render.RenderSys.pin_destroy(ren, wh)
+        }
+        if iid != 0u32 {
+            native_render.RenderSys.release_image(ren, iid)
+        }
+    }
+    pm.pins.clear()
+}
+
+/// Main event dispatcher for all pin windows (`WIN_PIN`) and non-activating
+/// inline annotation toolbars (`WIN_PIN_TOOLBAR`).
+pub fn PinManager.handle_render_event(
+    mut pm: app.pin.PinManager,
+    ev: native_render.UiEvent,
+    ren: u64,
+    settings: core.config.Settings,
+) -> app.pin.PinAction needs { native_render.RenderSys, native_sys.platform.PlatformSys } {
+    if ev.win_kind == native_render.WIN_PIN_TOOLBAR {
+        if find_edit_by_toolbar(pm, ev.win_handle) is .Some(ed_idx) {
+            return handle_toolbar_event(mut pm, ed_idx, ev, ren)
+        }
+        return .None
+    }
+    if ev.win_kind != native_render.WIN_PIN {
+        return .None
+    }
+    let .Some(pin_idx) = find_pin_by_handle(pm, ev.win_handle) else {
+        return .None
+    }
+
+    let kind = ev.kind
+    if kind == native_render.UI_EV_MOUSE_DOWN {
+        handle_pin_mouse_down(mut pm, pin_idx, ev, ren)
+        return .None
+    }
+    if kind == native_render.UI_EV_MOUSE_MOVE {
+        handle_pin_mouse_move(mut pm, pin_idx, ev, ren)
+        return .None
+    }
+    if kind == native_render.UI_EV_MOUSE_UP {
+        return handle_pin_mouse_up(mut pm, pin_idx, ev, ren, settings)
+    }
+    if kind == native_render.UI_EV_MOUSE_DBLCLK {
+        if ev.button == 0u32 && !is_group_editing(pm, pm.pins[pin_idx].group) {
+            if pm.pins[pin_idx].swallow_btn == SWALLOW_NONE {
+                let group = pm.pins[pin_idx].group
+                close_group(mut pm, group, ren)
+            }
+        }
+        return .None
+    }
+    if kind == native_render.UI_EV_WHEEL {
+        handle_pin_wheel(mut pm, pin_idx, ev, ren)
+        return .None
+    }
+    if kind == native_render.UI_EV_KEY_DOWN {
+        return handle_pin_key_down(mut pm, pin_idx, ev, ren, settings)
+    }
+    if kind == native_render.UI_EV_CHAR {
+        handle_pin_char(mut pm, pin_idx, ev, ren)
+        return .None
+    }
+    if kind == native_render.UI_EV_IME_PREEDIT {
+        handle_pin_ime(mut pm, pin_idx, ren, false)
+        return .None
+    }
+    if kind == native_render.UI_EV_IME_COMMIT {
+        handle_pin_ime(mut pm, pin_idx, ren, true)
+        return .None
+    }
+    if kind == native_render.UI_EV_CLOSE {
+        let group = pm.pins[pin_idx].group
+        close_group(mut pm, group, ren)
+        return .None
+    }
+    .None
+}
+
+// ---- Registry & Geometry Helpers -------------------------------------------
+
+priv fn find_pin_by_handle(pm: app.pin.PinManager, win_handle: u64) -> Option<u64> {
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].win_handle == win_handle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_pin_by_id(pm: app.pin.PinManager, id: u64) -> Option<u64> {
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_edit_by_group(pm: app.pin.PinManager, group: u64) -> Option<u64> {
+    for i in 0u64..pm.edits.len() {
+        if pm.edits[i].group == group {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_edit_by_toolbar(pm: app.pin.PinManager, tb_handle: u64) -> Option<u64> {
+    for i in 0u64..pm.edits.len() {
+        if pm.edits[i].toolbar_handle == tb_handle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_group_editing(pm: app.pin.PinManager, group: u64) -> bool {
+    find_edit_by_group(pm, group).is_some()
+}
+
+priv fn group_size(pm: app.pin.PinManager, group: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].group == group {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn pin_layout_state(p: app.pin.PinEntry) -> editor.pin_snap.PinLayoutState {
+    editor.pin_snap.PinLayoutState {
+        id: p.id,
+        group: p.group,
+        pixel_w: p.pixel_w,
+        pixel_h: p.pixel_h,
+        zoom: p.zoom,
+        client_rect: p.client_rect,
+        layout_rect: p.layout_rect,
+    }
+}
+
+priv fn all_layout_states(pm: app.pin.PinManager) -> Vec<editor.pin_snap.PinLayoutState> {
+    let out: Vec<editor.pin_snap.PinLayoutState> = Vec.with_capacity(pm.pins.len())
+    for i in 0u64..pm.pins.len() {
+        out.push(pin_layout_state(pm.pins[i]))
+    }
+    out
+}
+
+priv fn pin_precise_rect(p: app.pin.PinEntry) -> editor.pin_snap.PreciseRect {
+    pin_layout_state(p).precise_rect()
+}
+
+priv fn group_bbox(pm: app.pin.PinManager, group: u64) -> Option<core.geom.IRect> {
+    let has = false
+    let bbox = core.geom.IRect {}
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].group != group {
+            continue
+        }
+        if !has {
+            bbox = pm.pins[i].client_rect
+            has = true
+        } else {
+            bbox = editor.pin_snap.irect_union(bbox, pm.pins[i].client_rect)
+        }
+    }
+    if has { .Some(bbox) } else { .None }
+}
+
+priv fn clear_pendings_targeting(mut pm: app.pin.PinManager, target_id: u64, ren: u64) needs { native_render.RenderSys } {
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].pending_snap is .Some(ps) {
+            if ps.target_id == target_id {
+                pm.pins[i].pending_snap = .None
+                pm.pins[i].hover_stitch = false
+                render_pin(mut pm, ren, i)
+            }
+        }
+    }
+}
+
+priv fn close_button_rect_phys(p: app.pin.PinEntry, scale: f32) -> core.geom.Rect {
+    let s = if scale < 0.01 { 1.0 } else { scale }
+    let btn = 22.0 * s
+    let pad = 6.0 * s
+    core.geom.Rect {
+        x: p.client_rect.w.to_f32() - pad - btn,
+        y: pad,
+        w: btn,
+        h: btn,
+    }
+}
+
+priv fn stitch_button_rect_phys(
+    pm: app.pin.PinManager,
+    pin_idx: u64,
+    scale: f32,
+) -> Option<core.geom.Rect> {
+    let .Some(ps) = pm.pins[pin_idx].pending_snap else {
+        return .None
+    }
+    let .Some(t_idx) = find_pin_by_id(pm, ps.target_id) else {
+        return .None
+    }
+    let s = if scale < 0.01 { 1.0 } else { scale }
+    let orig = editor.pin_snap.stitch_button_origin(
+        pm.pins[pin_idx].client_rect,
+        pm.pins[t_idx].client_rect,
+        ps.side,
+        s,
+    )
+    let btn = 22.0 * s
+    .Some(core.geom.Rect {
+        x: orig.x * s,
+        y: orig.y * s,
+        w: btn,
+        h: btn,
+    })
+}
+
+priv fn show_chrome_buttons(pm: app.pin.PinManager, pin_idx: u64, scale: f32) -> bool {
+    if is_group_editing(pm, pm.pins[pin_idx].group) {
+        return false
+    }
+    let s = if scale < 0.01 { 1.0 } else { scale }
+    let lw = pm.pins[pin_idx].client_rect.w.to_f32() / s
+    let lh = pm.pins[pin_idx].client_rect.h.to_f32() / s
+    lw >= editor.pin_snap.BUTTON_MIN_SIDE && lh >= editor.pin_snap.BUTTON_MIN_SIDE
+}
+
+priv fn holds_close_button(pm: app.pin.PinManager, pin_idx: u64) -> bool {
+    let layouts = all_layout_states(pm)
+    let group = pm.pins[pin_idx].group
+    let id = pm.pins[pin_idx].id
+    editor.pin_snap.close_button_holder(layouts.view_of(), group) == .Some(id)
+}
+
+priv fn pt_in_rect(r: core.geom.Rect, x: f32, y: f32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+priv fn encode_utf8_scalar(scalar: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    if scalar < 0x80u32 {
+        b.push_byte(scalar.to_u8())
+    } else if scalar < 0x800u32 {
+        b.push_byte((0xC0u32 | (scalar >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (scalar & 0x3Fu32)).to_u8())
+    } else if scalar < 0x10000u32 {
+        b.push_byte((0xE0u32 | (scalar >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((scalar >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (scalar & 0x3Fu32)).to_u8())
+    } else if scalar <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (scalar >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((scalar >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((scalar >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (scalar & 0x3Fu32)).to_u8())
+    }
+    b.to_str() ?? ""
+}
+
+// ---- Rendering (Pins & Non-Activating PinToolbar) --------------------------
+
+priv fn render_group(mut pm: app.pin.PinManager, group: u64, ren: u64) needs { native_render.RenderSys } {
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].group == group {
+            render_pin(mut pm, ren, i)
+        }
+    }
+    if find_edit_by_group(pm, group) is .Some(ed_idx) {
+        render_pin_toolbar(mut pm, ren, ed_idx)
+    }
+}
+
+priv fn render_pin(mut pm: app.pin.PinManager, ren: u64, pin_idx: u64) needs { native_render.RenderSys } {
+    if pin_idx >= pm.pins.len() {
+        return
+    }
+    let win_handle = pm.pins[pin_idx].win_handle
+    let img_id = pm.pins[pin_idx].img_id
+    let pw = pm.pins[pin_idx].client_rect.w.to_f32()
+    let ph = pm.pins[pin_idx].client_rect.h.to_f32()
+    let pin_x = pm.pins[pin_idx].client_rect.x
+    let pin_y = pm.pins[pin_idx].client_rect.y
+    let group = pm.pins[pin_idx].group
+    let has_pending = pm.pins[pin_idx].pending_snap.is_some()
+    let hover_close = pm.pins[pin_idx].hover_close
+    let hover_stitch = pm.pins[pin_idx].hover_stitch
+
+    let raw_scale = native_render.RenderSys.win_dpi_scale(win_handle)
+    let scale = if raw_scale < 0.01 { 1.0 } else { raw_scale }
+    let rad = 6.0 * scale
+
+    let ed_opt = find_edit_by_group(pm, group)
+    let show_btns = show_chrome_buttons(pm, pin_idx, scale)
+    let show_close = show_btns && holds_close_button(pm, pin_idx)
+    let close_r = close_button_rect_phys(pm.pins[pin_idx], scale)
+    let stitch_r_opt: Option<core.geom.Rect> = if show_btns {
+        stitch_button_rect_phys(pm, pin_idx, scale)
+    } else {
+        .None
+    }
+
+    pm.dl.clear()
+    pm.dl.clip_push(0.0, 0.0, pw, ph, rad)
+    pm.dl.image_bgra(0.0, 0.0, pw, ph, img_id, 1.0, false)
+
+    if ed_opt is .Some(ed_idx) {
+        let off = pm.edits[ed_idx].edit.tile_edit_offset(pin_x, pin_y)
+        let marks = pm.edits[ed_idx].edit.session.visible()
+        let ew = pm.edits[ed_idx].edit.extent_w
+        let eh = pm.edits[ed_idx].edit.extent_h
+
+        // 1. Live mosaic preview tiles from group backdrop
+        for mi in 0u64..marks.len() {
+            match marks[mi].shape {
+                .Mosaic { points, block_size } => {
+                    let tiles = editor.raster.compute_mosaic_tiles(
+                        pm.edits[ed_idx].edit.backdrop.view_of(),
+                        ew,
+                        eh,
+                        ew * 4u32,
+                        points.view_of(),
+                        block_size,
+                    )
+                    for ti in 0u64..tiles.len() {
+                        let t = tiles[ti]
+                        pm.dl.fill_rect(
+                            t.rect.x - off.x,
+                            t.rect.y - off.y,
+                            t.rect.w,
+                            t.rect.h,
+                            0.0,
+                            0xFF00_0000u32 | t.rgb,
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Non-mosaic, non-text marks via exact CoverageMask runs (pixel-identical to export)
+        for mi in 0u64..marks.len() {
+            let el = marks[mi]
+            if el.shape is .Mosaic { .. } | .Text { .. } {
+                continue
+            }
+            if editor.raster.element_mask(el) is .Some(mask) {
+                let cruns = mask.runs()
+                let rc: Vec<native_render.RunC> = Vec.with_capacity(cruns.len())
+                for ri in 0u64..cruns.len() {
+                    let r = cruns[ri]
+                    rc.push(native_render.RunC {
+                        y: r.y,
+                        x0: r.x0,
+                        x1: r.x1,
+                        alpha: r.alpha.to_u32(),
+                    })
+                }
+                pm.dl.coverage_runs(-off.x, -off.y, 1.0, el.stroke, rc.view_of())
+            }
+        }
+
+        // 3. Committed text elements
+        for mi in 0u64..marks.len() {
+            let el = marks[mi]
+            if el.shape is .Text { text, font_size } {
+                pm.dl.text(
+                    el.bounds.x - off.x,
+                    el.bounds.y - off.y,
+                    0.0,
+                    0.0,
+                    text,
+                    font_size,
+                    el.stroke,
+                    0u32,
+                )
+            }
+        }
+
+        // 4. Active live TextDraft (with caret & IME candidate anchor)
+        if pm.edits[ed_idx].edit.text is .Some(draft) {
+            let dx = draft.pt.x - off.x
+            let dy = draft.pt.y - off.y
+            let preview = "${draft.buf}|"
+            pm.dl.text(
+                dx,
+                dy,
+                0.0,
+                0.0,
+                preview,
+                editor.document.TEXT_FONT_SIZE,
+                pm.edits[ed_idx].edit.session.stroke_argb,
+                0u32,
+            )
+            native_render.RenderSys.pin_set_ime_pos(win_handle, dx.to_i32(), dy.to_i32())
+            native_render.RenderSys.pin_set_cursor(win_handle, native_render.CURSOR_IBEAM)
+        } else {
+            let cur = match pm.edits[ed_idx].edit.session.tool {
+                .Select => native_render.CURSOR_ARROW
+                .Text => native_render.CURSOR_IBEAM
+                _ => native_render.CURSOR_CROSS
+            }
+            native_render.RenderSys.pin_set_cursor(win_handle, cur)
+        }
+    } else {
+        let cur = if hover_close || hover_stitch {
+            native_render.CURSOR_HAND
+        } else {
+            native_render.CURSOR_ARROW
+        }
+        native_render.RenderSys.pin_set_cursor(win_handle, cur)
+    }
+
+    pm.dl.clip_pop()
+
+    // Crisp outer border (accent when snap preview is active, translucent white otherwise)
+    if has_pending && ed_opt.is_none() {
+        pm.dl.stroke_rect(0.0, 0.0, pw, ph, rad, 2.0 * scale, editor.theme.ACCENT_ARGB)
+    } else {
+        pm.dl.stroke_rect(0.0, 0.0, pw, ph, rad, 1.0, 0xB3FF_FFFFu32)
+    }
+
+    // Group ✕ close badge
+    if show_close {
+        let bg = if hover_close { 0xE6E0_4038u32 } else { 0x8C00_0000u32 }
+        pm.dl.fill_ellipse(close_r.x, close_r.y, close_r.w, close_r.h, bg)
+        let ic = 12.0 * scale
+        let pad = (close_r.w - ic) * 0.5
+        pm.dl.icon(close_r.x + pad, close_r.y + pad, ic, ic, native_render.ICON_CLOSE, 0xFFFF_FFFFu32)
+    }
+
+    // Seam ✓ confirm badge
+    if stitch_r_opt is .Some(sr) {
+        let bg = if hover_stitch { 0xF228_A858u32 } else { 0x8C00_0000u32 }
+        pm.dl.fill_ellipse(sr.x, sr.y, sr.w, sr.h, bg)
+        let ic = 12.0 * scale
+        let pad = (sr.w - ic) * 0.5
+        pm.dl.icon(sr.x + pad, sr.y + pad, ic, ic, native_render.ICON_CHECK, 0xFFFF_FFFFu32)
+    }
+
+    let _ = pm.dl.present(ren, win_handle, false)
+}
+
+priv fn render_pin_toolbar(mut pm: app.pin.PinManager, ren: u64, ed_idx: u64) needs { native_render.RenderSys } {
+    if ed_idx >= pm.edits.len() {
+        return
+    }
+    let tb_handle = pm.edits[ed_idx].toolbar_handle
+    if tb_handle == 0u64 {
+        return
+    }
+    let raw_scale = native_render.RenderSys.win_dpi_scale(tb_handle)
+    let s = if raw_scale < 0.01 { 1.0 } else { raw_scale }
+    let count = pm.edits[ed_idx].visible_items.len()
+    let lay = editor.toolbar.pin_toolbar_layout(count)
+
+    let bx = lay.bar_x.to_f32() * s
+    let by = lay.bar_y.to_f32() * s
+    let bw = lay.bar_w.to_f32() * s
+    let bh = lay.bar_h.to_f32() * s
+    let bar_phys = core.geom.Rect { x: bx, y: by, w: bw, h: bh }
+    let bar_rad = editor.theme.TOOLBAR_RADIUS * s
+    let btn_rad = editor.theme.TOOLBAR_BTN_RADIUS * s
+
+    let active_tool_id = pm.edits[ed_idx].edit.session.tool.id()
+    let can_undo = pm.edits[ed_idx].edit.session.history.can_undo()
+    let can_redo = pm.edits[ed_idx].edit.session.history.can_redo()
+    let color_open = pm.edits[ed_idx].edit.color_open
+    let stroke_argb = pm.edits[ed_idx].edit.session.stroke_argb
+    let hover_btn = pm.edits[ed_idx].hover_btn
+    let hover_sw = pm.edits[ed_idx].hover_swatch
+
+    pm.dl.clear()
+    pm.dl.shadow_rect(bx, by, bw, bh, bar_rad, 6.0 * s, 2.0 * s, editor.theme.CHROME_SHADOW_ARGB)
+    pm.dl.fill_rect(bx, by, bw, bh, bar_rad, editor.theme.SURFACE_ARGB)
+    pm.dl.stroke_rect(bx, by, bw, bh, bar_rad, 1.0, editor.theme.BORDER_ARGB)
+
+    let color_idx: u64 = 0
+    for i in 0u64..count {
+        let id = pm.edits[ed_idx].visible_items[i]
+        let is_color = id == editor.toolbar.COLOR
+        if is_color {
+            color_idx = i
+        }
+        let active = if is_color { color_open } else { active_tool_id == id }
+        let disabled = (id == editor.toolbar.UNDO && !can_undo) || (id == editor.toolbar.REDO && !can_redo)
+        let r = editor.toolbar.item_rect(bar_phys, i, count)
+
+        if active {
+            pm.dl.fill_rect(r.x, r.y, r.w, r.h, btn_rad, editor.theme.ACTIVE_BG_ARGB)
+        } else if !disabled && hover_btn == i.to_i32() {
+            pm.dl.fill_rect(r.x, r.y, r.w, r.h, btn_rad, editor.theme.ELEVATED_SURFACE_ARGB)
+        }
+
+        let fg = if disabled {
+            editor.theme.DISABLED_FG_ARGB
+        } else if active {
+            editor.theme.ACCENT_ARGB
+        } else {
+            editor.theme.PRIMARY_FG_ARGB
+        }
+
+        if is_color {
+            let sw = editor.theme.TOOLBAR_SWATCH_ICON * s
+            let pad = (r.w - sw) * 0.5
+            pm.dl.fill_ellipse(r.x + pad, r.y + pad, sw, sw, stroke_argb)
+            pm.dl.stroke_ellipse(r.x + pad, r.y + pad, sw, sw, 1.0, editor.theme.BORDER_ARGB)
+        } else if editor.toolbar.icon_id(id) is .Some(ic) {
+            let isz = editor.theme.TOOLBAR_ICON * s
+            let pad = (r.w - isz) * 0.5
+            pm.dl.icon(r.x + pad, r.y + pad, isz, isz, ic.index(), fg)
+        }
+    }
+
+    if color_open {
+        let sw_orig = editor.toolbar.pin_swatches_origin(lay, color_idx)
+        let sx = sw_orig.x * s
+        let sy = sw_orig.y * s
+        let sw_w = lay.swatch_w.to_f32() * s
+        let sw_h = lay.swatch_h.to_f32() * s
+        pm.dl.shadow_rect(sx, sy, sw_w, sw_h, bar_rad, 6.0 * s, 2.0 * s, editor.theme.CHROME_SHADOW_ARGB)
+        pm.dl.fill_rect(sx, sy, sw_w, sw_h, bar_rad, editor.theme.SURFACE_ARGB)
+        pm.dl.stroke_rect(sx, sy, sw_w, sw_h, bar_rad, 1.0, editor.theme.BORDER_ARGB)
+
+        let pad = editor.theme.TOOLBAR_PAD * s
+        let cell = editor.theme.TOOLBAR_SWATCH * s
+        let gap = editor.theme.TOOLBAR_SWATCH_GAP * s
+        for si in 0u64..editor.theme.SWATCH_COUNT {
+            let col = editor.theme.SWATCHES[si]
+            let cx = sx + pad + si.to_f32() * (cell + gap)
+            let cy = sy + pad
+            pm.dl.fill_ellipse(cx, cy, cell, cell, col)
+            let is_sel = col == stroke_argb || hover_sw == si.to_i32()
+            let b_col = if is_sel { editor.theme.ACCENT_ARGB } else { editor.theme.BORDER_ARGB }
+            let b_w = if is_sel { 2.0 * s } else { 1.0 }
+            pm.dl.stroke_ellipse(cx, cy, cell, cell, b_w, b_col)
+        }
+    }
+
+    let cur = if hover_btn >= 0 || hover_sw >= 0 {
+        native_render.CURSOR_HAND
+    } else {
+        native_render.CURSOR_ARROW
+    }
+    native_render.RenderSys.pin_set_cursor(tb_handle, cur)
+    let _ = pm.dl.present(ren, tb_handle, false)
+}
+
+// ---- Mouse, Drag, Snap, Wheel Zoom & Stitch Handlers -----------------------
+
+priv fn handle_pin_mouse_down(
+    mut pm: app.pin.PinManager,
+    pin_idx: u64,
+    ev: native_render.UiEvent,
+    ren: u64,
+) needs { native_render.RenderSys, native_sys.platform.PlatformSys } {
+    if ev.button != 0u32 {
+        return
+    }
+    let group = pm.pins[pin_idx].group
+    if find_edit_by_group(pm, group) is .Some(ed_idx) {
+        let pt = pm.edits[ed_idx].edit.to_edit_point(
+            pm.pins[pin_idx].client_rect.x,
+            pm.pins[pin_idx].client_rect.y,
+            ev.x,
+            ev.y,
+            1.0,
+        )
+        pm.edits[ed_idx].edit.color_open = false
+        pm.edits[ed_idx].active_tile_id = pm.pins[pin_idx].id
+        editor.document.commit_text_draft(
+            mut pm.edits[ed_idx].edit.session,
+            mut pm.edits[ed_idx].edit.text,
+        )
+        match pm.edits[ed_idx].edit.session.pointer_pressed(pt) {
+            .RequestText => {
+                pm.edits[ed_idx].edit.text = .Some(editor.document.TextDraft.new(pt))
+                pm.pins[pin_idx].edit_down = .None
+            }
+            .Capture => {
+                pm.pins[pin_idx].edit_down = .Some(pt)
+            }
+        }
+        render_group(mut pm, group, ren)
+        return
+    }
+
+    // Check round chrome buttons first (swallow press so it never drags or dblclks)
+    let raw_scale = native_render.RenderSys.win_dpi_scale(pm.pins[pin_idx].win_handle)
+    let scale = if raw_scale < 0.01 { 1.0 } else { raw_scale }
+    if show_chrome_buttons(pm, pin_idx, scale) {
+        if holds_close_button(pm, pin_idx) {
+            let cr = close_button_rect_phys(pm.pins[pin_idx], scale)
+            if pt_in_rect(cr, ev.x, ev.y) {
+                pm.pins[pin_idx].swallow_btn = SWALLOW_CLOSE
+                return
+            }
+        }
+        if stitch_button_rect_phys(pm, pin_idx, scale) is .Some(sr) {
+            if pt_in_rect(sr, ev.x, ev.y) {
+                pm.pins[pin_idx].swallow_btn = SWALLOW_STITCH
+                return
+            }
+        }
+    }
+
+    pm.pins[pin_idx].swallow_btn = SWALLOW_NONE
+    let cursor = native_sys.platform.PlatformSys.cursor_pos()
+    let rx: i32 = 0
+    let ry: i32 = 0
+    let rw: i32 = 0
+    let rh: i32 = 0
+    if native_render.RenderSys.pin_get_rect(pm.pins[pin_idx].win_handle, mut rx, mut ry, mut rw, mut rh) != 0i32 {
+        pm.pins[pin_idx].client_rect = core.geom.IRect { x: rx, y: ry, w: rw, h: rh }
+    }
+    pm.pins[pin_idx].dragging = true
+    pm.pins[pin_idx].drag_off_x = cursor.x - pm.pins[pin_idx].client_rect.x
+    pm.pins[pin_idx].drag_off_y = cursor.y - pm.pins[pin_idx].client_rect.y
+
+    let my_id = pm.pins[pin_idx].id
+    clear_pendings_targeting(mut pm, my_id, ren)
+}
+
+priv fn handle_pin_mouse_move(
+    mut pm: app.pin.PinManager,
+    pin_idx: u64,
+    ev: native_render.UiEvent,
+    ren: u64,
+) needs { native_render.RenderSys, native_sys.platform.PlatformSys } {
+    let group = pm.pins[pin_idx].group
+    if find_edit_by_group(pm, group) is .Some(ed_idx) {
+        let .Some(down_pt) = pm.pins[pin_idx].edit_down else {
+            return
+        }
+        let pt = pm.edits[ed_idx].edit.to_edit_point(
+            pm.pins[pin_idx].client_rect.x,
+            pm.pins[pin_idx].client_rect.y,
+            ev.x,
+            ev.y,
+            1.0,
+        )
+        let tool = pm.edits[ed_idx].edit.session.tool
+        if !(tool is .Select | .Text) {
+            if !pm.edits[ed_idx].edit.session.is_dragging() {
+                let _ = pm.edits[ed_idx].edit.session.pointer_pressed(down_pt)
+            }
+            pm.edits[ed_idx].edit.session.pointer_moved(pt)
+            render_group(mut pm, group, ren)
+        } else if pm.edits[ed_idx].edit.session.is_dragging() && pm.edits[ed_idx].edit.session.selected_id.is_some() {
+            pm.edits[ed_idx].edit.session.pointer_moved(pt)
+            render_group(mut pm, group, ren)
+        }
+        return
+    }
+
+    if !pm.pins[pin_idx].dragging {
+        // Hover highlight on ✕ and ✓ badges
+        let raw_scale = native_render.RenderSys.win_dpi_scale(pm.pins[pin_idx].win_handle)
+        let scale = if raw_scale < 0.01 { 1.0 } else { raw_scale }
+        let next_hc = false
+        let next_hs = false
+        if show_chrome_buttons(pm, pin_idx, scale) {
+            if holds_close_button(pm, pin_idx) {
+                next_hc = pt_in_rect(close_button_rect_phys(pm.pins[pin_idx], scale), ev.x, ev.y)
+            }
+            if stitch_button_rect_phys(pm, pin_idx, scale) is .Some(sr) {
+                next_hs = pt_in_rect(sr, ev.x, ev.y)
+            }
+        }
+        if next_hc != pm.pins[pin_idx].hover_close || next_hs != pm.pins[pin_idx].hover_stitch {
+            pm.pins[pin_idx].hover_close = next_hc
+            pm.pins[pin_idx].hover_stitch = next_hs
+            render_pin(mut pm, ren, pin_idx)
+        }
+        return
+    }
+
+    let cursor = native_sys.platform.PlatformSys.cursor_pos()
+    let cur_rect = pm.pins[pin_idx].client_rect
+    let raw = core.geom.IRect {
+        x: cursor.x - pm.pins[pin_idx].drag_off_x,
+        y: cursor.y - pm.pins[pin_idx].drag_off_y,
+        w: cur_rect.w,
+        h: cur_rect.h,
+    }
+
+    let had_pending = pm.pins[pin_idx].pending_snap.is_some()
+    let target = raw
+    pm.pins[pin_idx].pending_snap = .None
+
+    // Only a lone pin snaps to exposed edges of other pins/groups; Alt bypasses snapping.
+    if group_size(pm, group) == 1u64 {
+        let my_id = pm.pins[pin_idx].id
+        let others: Vec<editor.pin_snap.Tile> = Vec.with_capacity(pm.pins.len())
+        for i in 0u64..pm.pins.len() {
+            if pm.pins[i].id == my_id || is_group_editing(pm, pm.pins[i].group) {
+                continue
+            }
+            others.push(editor.pin_snap.Tile {
+                id: pm.pins[i].id,
+                rect: pm.pins[i].client_rect,
+                group: pm.pins[i].group,
+            })
+        }
+        let alt_down = (ev.mods & native_render.UI_MOD_ALT) != 0u32
+        let mode = if alt_down {
+            editor.pin_snap.SnapMode.AltBypass
+        } else if had_pending {
+            editor.pin_snap.SnapMode.KeepPending
+        } else {
+            editor.pin_snap.SnapMode.Attach
+        }
+        if editor.pin_snap.find_snap_with_hysteresis(raw, others.view_of(), mode) is .Some(snap) {
+            target = snap.rect
+            pm.pins[pin_idx].pending_snap = .Some(app.pin.PendingSnap {
+                target_id: snap.target_id,
+                side: snap.side,
+            })
+        }
+    }
+
+    let dx = target.x - cur_rect.x
+    let dy = target.y - cur_rect.y
+    if dx != 0 || dy != 0 {
+        let batch: Vec<native_render.DeferPosItem> = []
+        for i in 0u64..pm.pins.len() {
+            if pm.pins[i].group != group {
+                continue
+            }
+            pm.pins[i].client_rect.x += dx
+            pm.pins[i].client_rect.y += dy
+            batch.push(native_render.DeferPosItem {
+                pin_handle: pm.pins[i].win_handle,
+                x: pm.pins[i].client_rect.x,
+                y: pm.pins[i].client_rect.y,
+                w: pm.pins[i].client_rect.w,
+                h: pm.pins[i].client_rect.h,
+                flags: 1u32, // SWP_NOSIZE
+            })
+        }
+        let _ = native_render.RenderSys.pin_defer_pos(batch.view_of())
+    }
+
+    if had_pending || pm.pins[pin_idx].pending_snap.is_some() {
+        render_pin(mut pm, ren, pin_idx)
+    }
+}
+
+priv fn handle_pin_mouse_up(
+    mut pm: app.pin.PinManager,
+    pin_idx: u64,
+    ev: native_render.UiEvent,
+    ren: u64,
+    settings: core.config.Settings,
+) -> app.pin.PinAction needs { native_render.RenderSys, native_sys.platform.PlatformSys } {
+    let group = pm.pins[pin_idx].group
+    if ev.button == 0u32 {
+        let sw = pm.pins[pin_idx].swallow_btn
+        if sw != SWALLOW_NONE {
+            pm.pins[pin_idx].swallow_btn = SWALLOW_NONE
+            let raw_scale = native_render.RenderSys.win_dpi_scale(pm.pins[pin_idx].win_handle)
+            let scale = if raw_scale < 0.01 { 1.0 } else { raw_scale }
+            if sw == SWALLOW_CLOSE {
+                if pt_in_rect(close_button_rect_phys(pm.pins[pin_idx], scale), ev.x, ev.y) {
+                    close_group(mut pm, group, ren)
+                }
+            } else if sw == SWALLOW_STITCH {
+                if stitch_button_rect_phys(pm, pin_idx, scale) is .Some(sr) {
+                    if pt_in_rect(sr, ev.x, ev.y) {
+                        confirm_stitch(mut pm, pin_idx, ren)
+                    }
+                }
+            }
+            return .None
+        }
+
+        if find_edit_by_group(pm, group) is .Some(ed_idx) {
+            if pm.pins[pin_idx].edit_down.is_some() {
+                pm.pins[pin_idx].edit_down = .None
+                pm.edits[ed_idx].edit.session.pointer_released()
+                render_group(mut pm, group, ren)
+            }
+            return .None
+        }
+
+        if pm.pins[pin_idx].dragging {
+            pm.pins[pin_idx].dragging = false
+            render_pin(mut pm, ren, pin_idx)
+        }
+        return .None
+    }
+
+    if ev.button == 1u32 {
+        // Right-click drops an active text draft first; otherwise shows native RMB popup menu.
+        if find_edit_by_group(pm, group) is .Some(ed_idx) {
+            if pm.edits[ed_idx].edit.text.is_some() {
+                pm.edits[ed_idx].edit.text = .None
+                render_group(mut pm, group, ren)
+                return .None
+            }
+        }
+        return show_pin_context_menu(mut pm, pin_idx, ren, settings)
+    }
+
+    .None
+}
+
+priv fn handle_pin_wheel(
+    mut pm: app.pin.PinManager,
+    pin_idx: u64,
+    ev: native_render.UiEvent,
+    ren: u64,
+) needs { native_render.RenderSys } {
+    let group = pm.pins[pin_idx].group
+    if is_group_editing(pm, group) {
+        return
+    }
+    let delta = ev.data1.to_f32()
+    if delta == 0.0 {
+        return
+    }
+    let factor = editor.pin_snap.wheel_zoom_factor(delta)
+    let anchor_x = pm.pins[pin_idx].client_rect.x + std.f32.round(ev.x).to_i32()
+    let anchor_y = pm.pins[pin_idx].client_rect.y + std.f32.round(ev.y).to_i32()
+    zoom_group_about(mut pm, pin_idx, anchor_x, anchor_y, factor, ren)
+}
+
+priv fn zoom_group_about(
+    mut pm: app.pin.PinManager,
+    active_idx: u64,
+    anchor_x: i32,
+    anchor_y: i32,
+    factor: f32,
+    ren: u64,
+) needs { native_render.RenderSys } {
+    let layouts = all_layout_states(pm)
+    let changed = editor.pin_snap.zoom_pin_group(
+        mut layouts.slice_mut(0u64, layouts.len()),
+        active_idx,
+        anchor_x,
+        anchor_y,
+        factor,
+    )
+    if !changed {
+        return
+    }
+    let group = pm.pins[active_idx].group
+    let batch: Vec<native_render.DeferPosItem> = []
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].group != group {
+            continue
+        }
+        pm.pins[i].zoom = layouts[i].zoom
+        pm.pins[i].layout_rect = layouts[i].layout_rect
+        pm.pins[i].client_rect = layouts[i].client_rect
+        pm.pins[i].pending_snap = .None
+        batch.push(native_render.DeferPosItem {
+            pin_handle: pm.pins[i].win_handle,
+            x: pm.pins[i].client_rect.x,
+            y: pm.pins[i].client_rect.y,
+            w: pm.pins[i].client_rect.w,
+            h: pm.pins[i].client_rect.h,
+            flags: 0u32,
+        })
+    }
+    let _ = native_render.RenderSys.pin_defer_pos(batch.view_of())
+    render_group(mut pm, group, ren)
+}
+
+priv fn actual_size_group(mut pm: app.pin.PinManager, pin_idx: u64, ren: u64) needs { native_render.RenderSys } {
+    let group = pm.pins[pin_idx].group
+    if is_group_editing(pm, group) || pm.pins[pin_idx].zoom == 1.0 {
+        return
+    }
+    let .Some(bbox) = group_bbox(pm, group) else {
+        return
+    }
+    let factor = 1.0 / pm.pins[pin_idx].zoom
+    zoom_group_about(mut pm, pin_idx, bbox.x, bbox.y, factor, ren)
+}
+
+priv fn confirm_stitch(mut pm: app.pin.PinManager, pin_idx: u64, ren: u64) needs { native_render.RenderSys } {
+    let .Some(ps) = pm.pins[pin_idx].pending_snap else {
+        return
+    }
+    pm.pins[pin_idx].pending_snap = .None
+    pm.pins[pin_idx].hover_stitch = false
+
+    let .Some(t_idx) = find_pin_by_id(pm, ps.target_id) else {
+        render_pin(mut pm, ren, pin_idx)
+        return
+    }
+    let target_group = pm.pins[t_idx].group
+    if is_group_editing(pm, target_group) {
+        render_pin(mut pm, ren, pin_idx)
+        return
+    }
+    let me_rect = pm.pins[pin_idx].client_rect
+    let target_rect = pm.pins[t_idx].client_rect
+    if !editor.pin_snap.are_adjacent(me_rect, target_rect, editor.pin_snap.MIN_SHARED_EDGE) {
+        render_pin(mut pm, ren, pin_idx)
+        return
+    }
+
+    // Align subpixel PreciseRect flush against target before linking groups
+    let aligned = editor.pin_snap.snap_precise_on_confirm(
+        pin_precise_rect(pm.pins[pin_idx]),
+        me_rect,
+        pin_precise_rect(pm.pins[t_idx]),
+        target_rect,
+        ps.side,
+    )
+    let rounded = editor.pin_snap.rounded_rect(aligned)
+    pm.pins[pin_idx].layout_rect = .Some(aligned)
+    pm.pins[pin_idx].client_rect = rounded
+    let _ = native_render.RenderSys.pin_set_rect(
+        pm.pins[pin_idx].win_handle,
+        rounded.x,
+        rounded.y,
+        rounded.w,
+        rounded.h,
+    )
+
+    let my_id = pm.pins[pin_idx].id
+    let layouts = all_layout_states(pm)
+    if editor.pin_snap.link_groups(mut layouts.slice_mut(0u64, layouts.len()), my_id, ps.target_id) {
+        for i in 0u64..pm.pins.len() {
+            pm.pins[i].group = layouts[i].group
+        }
+    }
+    let new_group = pm.pins[pin_idx].group
+    render_group(mut pm, new_group, ren)
+}
+
+priv fn detach_pin(mut pm: app.pin.PinManager, pin_idx: u64, ren: u64) needs { native_render.RenderSys } {
+    let old_group = pm.pins[pin_idx].group
+    if is_group_editing(pm, old_group) || group_size(pm, old_group) <= 1u64 {
+        return
+    }
+    let fresh = pm.next_id
+    pm.next_id += 1u64
+    pm.pins[pin_idx].group = fresh
+    pm.pins[pin_idx].pending_snap = .None
+    render_group(mut pm, old_group, ren)
+    render_pin(mut pm, ren, pin_idx)
+}
+
+priv fn close_group(mut pm: app.pin.PinManager, group: u64, ren: u64) needs { native_render.RenderSys } {
+    if is_group_editing(pm, group) {
+        finish_edit(mut pm, group, false, ren)
+    }
+
+    let removed_ids: Vec<u64> = []
+    let kept: Vec<app.pin.PinEntry> = []
+    let old_pins = std.mem.take(mut pm.pins)
+    for p in move old_pins {
+        if p.group == group {
+            removed_ids.push(p.id)
+            if p.win_handle != 0u64 {
+                native_render.RenderSys.pin_destroy(ren, p.win_handle)
+            }
+            if p.img_id != 0u32 {
+                native_render.RenderSys.release_image(ren, p.img_id)
+            }
+        } else {
+            kept.push(move p)
+        }
+    }
+    pm.pins = kept
+
+    for ri in 0u64..removed_ids.len() {
+        clear_pendings_targeting(mut pm, removed_ids[ri], ren)
+    }
+}
+
+// ---- Keyboard, IME & Native RMB Context Menu -------------------------------
+
+priv fn handle_pin_key_down(
+    mut pm: app.pin.PinManager,
+    pin_idx: u64,
+    ev: native_render.UiEvent,
+    ren: u64,
+    settings: core.config.Settings,
+) -> app.pin.PinAction needs { native_render.RenderSys, native_sys.platform.PlatformSys } {
+    let vk = ev.data1
+    let ctrl = (ev.mods & native_render.UI_MOD_CTRL) != 0u32
+    let group = pm.pins[pin_idx].group
+
+    if vk == VK_ESCAPE {
+        if find_edit_by_group(pm, group) is .Some(ed_idx) {
+            if pm.edits[ed_idx].edit.text.is_some() {
+                pm.edits[ed_idx].edit.text = .None
+                render_group(mut pm, group, ren)
+            } else {
+                finish_edit(mut pm, group, false, ren)
+            }
+            return .None
+        }
+        close_group(mut pm, group, ren)
+        return .None
+    }
+
+    if vk == VK_RETURN {
+        if find_edit_by_group(pm, group) is .Some(ed_idx) {
+            if pm.edits[ed_idx].edit.text.is_some() {
+                editor.document.commit_text_draft(
+                    mut pm.edits[ed_idx].edit.session,
+                    mut pm.edits[ed_idx].edit.text,
+                )
+                render_group(mut pm, group, ren)
+            } else {
+                finish_edit(mut pm, group, true, ren)
+            }
+            return .None
+        }
+        confirm_stitch(mut pm, pin_idx, ren)
+        return .None
+    }
+
+    if vk == VK_BACK {
+        if find_edit_by_group(pm, group) is .Some(ed_idx) {
+            if pm.edits[ed_idx].edit.text is .Some(d) {
+                let next_d = d.clone()
+                if next_d.backspace() {
+                    pm.edits[ed_idx].edit.text = .Some(next_d)
+                    render_group(mut pm, group, ren)
+                }
+            }
+        }
+        return .None
+    }
+
+    if vk == VK_DELETE {
+        if find_edit_by_group(pm, group) is .Some(ed_idx) {
+            if pm.edits[ed_idx].edit.text.is_none() {
+                if pm.edits[ed_idx].edit.session.delete_selected() {
+                    render_group(mut pm, group, ren)
+                }
+            }
+        }
+        return .None
+    }
+
+    if ctrl && vk == VK_C {
+        return export_group(mut pm, group, false, true, ren)
+    }
+    if ctrl && vk == VK_S {
+        return export_group(mut pm, group, true, false, ren)
+    }
+    if ctrl && vk == VK_E {
+        start_edit(mut pm, group, ren, settings)
+        return .None
+    }
+    if ctrl && vk == VK_D {
+        detach_pin(mut pm, pin_idx, ren)
+        return .None
+    }
+    if ctrl && vk == VK_Z {
+        if find_edit_by_group(pm, group) is .Some(ed_idx) {
+            if pm.edits[ed_idx].edit.text.is_some() {
+                pm.edits[ed_idx].edit.text = .None
+            } else {
+                let _ = pm.edits[ed_idx].edit.session.undo()
+            }
+            render_group(mut pm, group, ren)
+        }
+        return .None
+    }
+    if ctrl && vk == VK_Y {
+        if find_edit_by_group(pm, group) is .Some(ed_idx) {
+            if pm.edits[ed_idx].edit.text.is_none() {
+                let _ = pm.edits[ed_idx].edit.session.redo()
+                render_group(mut pm, group, ren)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn handle_pin_char(
+    mut pm: app.pin.PinManager,
+    pin_idx: u64,
+    ev: native_render.UiEvent,
+    ren: u64,
+) needs { native_render.RenderSys } {
+    if (ev.mods & native_render.UI_MOD_CTRL) != 0u32 {
+        return
+    }
+    let group = pm.pins[pin_idx].group
+    let .Some(ed_idx) = find_edit_by_group(pm, group) else {
+        return
+    }
+    let .Some(d) = pm.edits[ed_idx].edit.text else {
+        return
+    }
+    let s = encode_utf8_scalar(ev.data1.to_u32())
+    if s.is_empty() {
+        return
+    }
+    let next_d = d.clone()
+    next_d.replace(.None, s)
+    pm.edits[ed_idx].edit.text = .Some(next_d)
+    render_group(mut pm, group, ren)
+}
+
+priv fn handle_pin_ime(
+    mut pm: app.pin.PinManager,
+    pin_idx: u64,
+    ren: u64,
+    is_commit: bool,
+) needs { native_render.RenderSys } {
+    let group = pm.pins[pin_idx].group
+    let .Some(ed_idx) = find_edit_by_group(pm, group) else {
+        return
+    }
+    let .Some(d) = pm.edits[ed_idx].edit.text else {
+        return
+    }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = if is_commit {
+        native_render.RenderSys.ime_commit(ren, mut buf)
+    } else {
+        native_render.RenderSys.ime_preedit(ren, mut buf)
+    }
+    let text = if n > 0u64 {
+        std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+    } else {
+        ""
+    }
+    let next_d = d.clone()
+    if is_commit {
+        if !text.is_empty() {
+            next_d.replace(.None, text)
+        }
+    } else {
+        next_d.replace_and_mark(.None, text)
+    }
+    pm.edits[ed_idx].edit.text = .Some(next_d)
+    render_group(mut pm, group, ren)
+}
+
+priv fn build_pin_context_menu(
+    editing: bool,
+    pending: bool,
+    grouped: bool,
+    zoomed: bool,
+) -> native_render.MenuBuilder {
+    let mb = native_render.MenuBuilder.new()
+    mb.item(MENU_COPY, "复制\tCtrl+C")
+    mb.item(MENU_SAVE, "保存\tCtrl+S")
+    mb.separator()
+    if editing {
+        mb.item(MENU_FINISH_EDIT, "完成标注\tEnter")
+        mb.item(MENU_CANCEL_EDIT, "取消标注\tEsc")
+    } else {
+        mb.item(MENU_ANNOTATE, "标注\tCtrl+E")
+        if pending {
+            mb.item(MENU_STITCH, "确认拼接\tEnter")
+        }
+        if grouped {
+            mb.item(MENU_DETACH, "从组中拆开\tCtrl+D")
+        }
+        if zoomed {
+            mb.item(MENU_ACTUAL_SIZE, "实际大小")
+        }
+    }
+    mb.separator()
+    mb.item(MENU_CLOSE, "关闭\tEsc")
+    mb.item(MENU_CLOSE_ALL, "关闭全部钉图")
+    mb
+}
+
+priv fn show_pin_context_menu(
+    mut pm: app.pin.PinManager,
+    pin_idx: u64,
+    ren: u64,
+    settings: core.config.Settings,
+) -> app.pin.PinAction needs { native_render.RenderSys, native_sys.platform.PlatformSys } {
+    let group = pm.pins[pin_idx].group
+    let editing = is_group_editing(pm, group)
+    let pending = pm.pins[pin_idx].pending_snap.is_some()
+    let grouped = group_size(pm, group) > 1u64
+    let zoomed = pm.pins[pin_idx].zoom != 1.0
+    let owner = pm.pins[pin_idx].win_handle
+
+    let mb = build_pin_context_menu(editing, pending, grouped, zoomed)
+    let cursor = native_sys.platform.PlatformSys.cursor_pos()
+    let cmd = mb.show(owner, cursor.x, cursor.y)
+    if cmd == 0u32 {
+        return .None
+    }
+    dispatch_menu_cmd(mut pm, pin_idx, cmd, ren, settings)
+}
+
+priv fn dispatch_menu_cmd(
+    mut pm: app.pin.PinManager,
+    pin_idx: u64,
+    cmd: u32,
+    ren: u64,
+    settings: core.config.Settings,
+) -> app.pin.PinAction needs { native_render.RenderSys, native_sys.platform.PlatformSys } {
+    if cmd == MENU_CLOSE_ALL {
+        pm.close_all(ren)
+        return .None
+    }
+    if pin_idx >= pm.pins.len() {
+        return .None
+    }
+    let group = pm.pins[pin_idx].group
+    if cmd == MENU_COPY {
+        return export_group(mut pm, group, false, true, ren)
+    }
+    if cmd == MENU_SAVE {
+        return export_group(mut pm, group, true, false, ren)
+    }
+    if cmd == MENU_ANNOTATE {
+        start_edit(mut pm, group, ren, settings)
+        return .None
+    }
+    if cmd == MENU_FINISH_EDIT {
+        finish_edit(mut pm, group, true, ren)
+        return .None
+    }
+    if cmd == MENU_CANCEL_EDIT {
+        finish_edit(mut pm, group, false, ren)
+        return .None
+    }
+    if cmd == MENU_STITCH {
+        confirm_stitch(mut pm, pin_idx, ren)
+        return .None
+    }
+    if cmd == MENU_DETACH {
+        detach_pin(mut pm, pin_idx, ren)
+        return .None
+    }
+    if cmd == MENU_ACTUAL_SIZE {
+        actual_size_group(mut pm, pin_idx, ren)
+        return .None
+    }
+    if cmd == MENU_CLOSE {
+        close_group(mut pm, group, ren)
+        return .None
+    }
+    .None
+}
+
+// ---- Cross-Seam Inline Editing & Non-Activating PinToolbar -----------------
+
+priv fn start_edit(
+    mut pm: app.pin.PinManager,
+    group: u64,
+    ren: u64,
+    settings: core.config.Settings,
+) needs { native_render.RenderSys, native_sys.platform.PlatformSys } {
+    if is_group_editing(pm, group) {
+        return
+    }
+    let .Some(bbox) = group_bbox(pm, group) else {
+        return
+    }
+
+    // Build screen-space backdrop for live mosaic averaging (zoom = 1.0 forces screen px).
+    let tiles: Vec<editor.pin_snap.TileImage> = []
+    let first_handle: u64 = 0u64
+    let first_id: u64 = 0u64
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].group != group {
+            continue
+        }
+        pm.pins[i].pending_snap = .None
+        pm.pins[i].dragging = false
+        pm.pins[i].hover_close = false
+        pm.pins[i].hover_stitch = false
+        if first_handle == 0u64 {
+            first_handle = pm.pins[i].win_handle
+            first_id = pm.pins[i].id
+        }
+        tiles.push(editor.pin_snap.TileImage {
+            id: pm.pins[i].id,
+            rect: editor.pin_snap.PreciseRect.from_irect(pm.pins[i].client_rect),
+            pixels: pm.pins[i].pixels.clone(),
+            width: pm.pins[i].pixel_w,
+            height: pm.pins[i].pixel_h,
+            zoom: 1.0,
+        })
+    }
+    let .Some(backdrop_img) = editor.pin_snap.compose(tiles.view_of()) else {
+        return
+    }
+
+    let edit = editor.document.GroupEditState.new(
+        group,
+        bbox.x,
+        bbox.y,
+        backdrop_img.width,
+        backdrop_img.height,
+        move backdrop_img.pixels,
+    )
+    edit.session = editor.document.Session.with_defaults(
+        settings.screenshot.annotation.stroke_argb(),
+        settings.screenshot.annotation.clamped_stroke_width(),
+        settings.screenshot.annotation.clamped_mosaic_block(),
+    )
+
+    let visible_items = editor.toolbar.visible_pin_items(settings.screenshot.hidden_toolbar_items.view_of())
+    let raw_scale = if first_handle != 0u64 {
+        native_render.RenderSys.win_dpi_scale(first_handle)
+    } else {
+        1.0
+    }
+    let scale = if raw_scale < 0.01 { 1.0 } else { raw_scale }
+    let vs = native_sys.platform.PlatformSys.virtual_screen()
+    let mon = core.geom.Rect {
+        x: vs.x.to_f32(),
+        y: vs.y.to_f32(),
+        w: vs.w.to_f32(),
+        h: vs.h.to_f32(),
+    }
+    let tb_rect = editor.toolbar.place_pin_toolbar(bbox, visible_items.len(), scale.to_f64(), mon)
+    let tb_handle = native_render.RenderSys.pin_create(
+        ren,
+        tb_rect.x,
+        tb_rect.y,
+        tb_rect.w,
+        tb_rect.h,
+        1i32, // non-activating PinToolbar!
+    )
+    let tb_hwnd = if tb_handle != 0u64 {
+        native_render.RenderSys.pin_hwnd(tb_handle)
+    } else {
+        0u64
+    }
+
+    pm.edits.push(app.pin.PinGroupEdit {
+        group,
+        edit,
+        toolbar_handle: tb_handle,
+        toolbar_hwnd: tb_hwnd,
+        toolbar_rect: tb_rect,
+        visible_items,
+        hover_btn: -1,
+        hover_swatch: -1,
+        active_tile_id: first_id,
+    })
+    render_group(mut pm, group, ren)
+}
+
+priv fn finish_edit(
+    mut pm: app.pin.PinManager,
+    group: u64,
+    commit: bool,
+    ren: u64,
+) needs { native_render.RenderSys } {
+    let .Some(ed_idx) = find_edit_by_group(pm, group) else {
+        return
+    }
+    let ed = pm.edits[ed_idx].clone()
+    let _ = pm.edits.try_remove(ed_idx)
+
+    if ed.toolbar_handle != 0u64 {
+        native_render.RenderSys.pin_destroy(ren, ed.toolbar_handle)
+    }
+
+    // Clear per-tile drag markers for this group
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].group == group {
+            pm.pins[i].edit_down = .None
+        }
+    }
+
+    if commit {
+        ed.edit.commit_drafts()
+        if !ed.edit.session.elements.is_empty() {
+            let tiles: Vec<editor.pin_snap.TileImage> = []
+            let rects: Vec<editor.pin_snap.PreciseRect> = []
+            let zooms: Vec<f32> = []
+            for i in 0u64..pm.pins.len() {
+                if pm.pins[i].group != group {
+                    continue
+                }
+                let pr = pin_precise_rect(pm.pins[i])
+                rects.push(pr)
+                zooms.push(pm.pins[i].zoom)
+                tiles.push(editor.pin_snap.TileImage {
+                    id: pm.pins[i].id,
+                    rect: pr,
+                    pixels: pm.pins[i].pixels.clone(),
+                    width: pm.pins[i].pixel_w,
+                    height: pm.pins[i].pixel_h,
+                    zoom: pm.pins[i].zoom,
+                })
+            }
+
+            // Pre-rasterize DirectWrite text bitmaps at canvas scale k before cross-seam flatten+slice
+            let text_bmps: Vec<editor.raster.TextBitmap> = []
+            let k_scale: f64 = if editor.pin_snap.layout(rects.view_of(), zooms.view_of()) is .Some(lay) {
+                lay.k.to_f64()
+            } else {
+                1.0
+            }
+            for ei in 0u64..ed.edit.session.elements.len() {
+                let el = ed.edit.session.elements[ei]
+                if el.shape is .Text { text, font_size } {
+                    let scaled_px = (font_size.to_f64() * k_scale).to_f32()
+                    let rt = native_render.raster_text(ren, text, scaled_px, el.stroke, 0u32)
+                    if rt.width > 0u32 && rt.height > 0u32 && !rt.bgra.is_empty() {
+                        text_bmps.push(editor.raster.TextBitmap {
+                            element_id: el.id,
+                            width: rt.width,
+                            height: rt.height,
+                            pixels: rt.bgra,
+                        })
+                    }
+                }
+            }
+
+            let flattened = editor.pin_snap.flatten_annotations_with_bitmaps(
+                ed.edit.session.elements.view_of(),
+                tiles.view_of(),
+                text_bmps.view_of(),
+            )
+            for fi in 0u64..flattened.len() {
+                let ft = flattened[fi]
+                if find_pin_by_id(pm, ft.id) is .Some(pi) {
+                    let next_img = native_render.RenderSys.upload_image(
+                        ren,
+                        pm.pins[pi].img_id,
+                        ft.pixels.view_of(),
+                        ft.width,
+                        ft.height,
+                    )
+                    if next_img != 0u32 {
+                        pm.pins[pi].img_id = next_img
+                    }
+                    pm.pins[pi].pixels = ft.pixels.clone()
+                    pm.pins[pi].pixel_w = ft.width
+                    pm.pins[pi].pixel_h = ft.height
+                    pm.pins[pi].zoom = ft.zoom
+                    if pm.pins[pi].layout_rect is .Some(lr) {
+                        pm.pins[pi].layout_rect = .Some(editor.pin_snap.PreciseRect {
+                            x: lr.x,
+                            y: lr.y,
+                            w: ft.width.to_f64() * ft.zoom.to_f64(),
+                            h: ft.height.to_f64() * ft.zoom.to_f64(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    render_group(mut pm, group, ren)
+}
+
+priv fn handle_toolbar_event(
+    mut pm: app.pin.PinManager,
+    ed_idx: u64,
+    ev: native_render.UiEvent,
+    ren: u64,
+) -> app.pin.PinAction needs { native_render.RenderSys } {
+    let tb_handle = pm.edits[ed_idx].toolbar_handle
+    let raw_scale = native_render.RenderSys.win_dpi_scale(tb_handle)
+    let s = if raw_scale < 0.01 { 1.0 } else { raw_scale }
+    let count = pm.edits[ed_idx].visible_items.len()
+    let lay = editor.toolbar.pin_toolbar_layout(count)
+    let bar_phys = core.geom.Rect {
+        x: lay.bar_x.to_f32() * s,
+        y: lay.bar_y.to_f32() * s,
+        w: lay.bar_w.to_f32() * s,
+        h: lay.bar_h.to_f32() * s,
+    }
+    let pt = core.geom.Point { x: ev.x, y: ev.y }
+
+    // Swatch popup hit rect (if open)
+    let color_idx: u64 = 0
+    for i in 0u64..count {
+        if pm.edits[ed_idx].visible_items[i] == editor.toolbar.COLOR {
+            color_idx = i
+            break
+        }
+    }
+    let sw_orig = editor.toolbar.pin_swatches_origin(lay, color_idx)
+    let sw_phys = core.geom.Rect {
+        x: sw_orig.x * s,
+        y: sw_orig.y * s,
+        w: lay.swatch_w.to_f32() * s,
+        h: lay.swatch_h.to_f32() * s,
+    }
+
+    if ev.kind == native_render.UI_EV_MOUSE_MOVE {
+        let next_btn: i32 = match editor.toolbar.toolbar_index_at(pt, bar_phys, count) {
+            .Some(idx) => idx.to_i32()
+            .None => -1
+        }
+        let next_sw: i32 = if pm.edits[ed_idx].edit.color_open {
+            match editor.toolbar.swatch_index_at(pt, sw_phys, editor.theme.SWATCH_COUNT) {
+                .Some(si) => si.to_i32()
+                .None => -1
+            }
+        } else {
+            -1
+        }
+        if next_btn != pm.edits[ed_idx].hover_btn || next_sw != pm.edits[ed_idx].hover_swatch {
+            pm.edits[ed_idx].hover_btn = next_btn
+            pm.edits[ed_idx].hover_swatch = next_sw
+            render_pin_toolbar(mut pm, ren, ed_idx)
+        }
+        return .None
+    }
+
+    if ev.kind == native_render.UI_EV_MOUSE_DOWN && ev.button == 0u32 {
+        let group = pm.edits[ed_idx].group
+        // Check colour swatch click first
+        if pm.edits[ed_idx].edit.color_open {
+            if editor.toolbar.swatch_index_at(pt, sw_phys, editor.theme.SWATCH_COUNT) is .Some(si) {
+                pm.edits[ed_idx].edit.session.stroke_argb = editor.theme.SWATCHES[si]
+                pm.edits[ed_idx].edit.color_open = false
+                render_group(mut pm, group, ren)
+                return .None
+            }
+        }
+        // Check toolbar button click
+        if editor.toolbar.toolbar_item_at(pt, bar_phys, pm.edits[ed_idx].visible_items.view_of()) is .Some(id) {
+            if pm.edits[ed_idx].edit.handle_toolbar(id) {
+                render_group(mut pm, group, ren)
+                return .None
+            }
+            if id == editor.toolbar.COMPLETE {
+                finish_edit(mut pm, group, true, ren)
+                return .None
+            }
+            if id == editor.toolbar.CANCEL {
+                finish_edit(mut pm, group, false, ren)
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+// ---- Group Composition & Export --------------------------------------------
+
+priv fn export_group(
+    mut pm: app.pin.PinManager,
+    group: u64,
+    save_file: bool,
+    copy_clip: bool,
+    ren: u64,
+) -> app.pin.PinAction needs { native_render.RenderSys } {
+    // Commit any active annotations before exporting (matches Rust pin.rs::export)
+    if is_group_editing(pm, group) {
+        finish_edit(mut pm, group, true, ren)
+    }
+    let tiles: Vec<editor.pin_snap.TileImage> = []
+    for i in 0u64..pm.pins.len() {
+        if pm.pins[i].group != group {
+            continue
+        }
+        tiles.push(editor.pin_snap.TileImage {
+            id: pm.pins[i].id,
+            rect: pin_precise_rect(pm.pins[i]),
+            pixels: pm.pins[i].pixels.clone(),
+            width: pm.pins[i].pixel_w,
+            height: pm.pins[i].pixel_h,
+            zoom: pm.pins[i].zoom,
+        })
+    }
+    let .Some(composed) = editor.pin_snap.compose(tiles.view_of()) else {
+        return .None
+    }
+    let px = composed.pixels
+    // Clipboard CF_DIB needs opaque white gaps; PNG export keeps transparent staircase gaps.
+    if copy_clip && !save_file {
+        editor.pin_snap.flatten_gaps(mut px.slice_mut(0u64, px.len()), 255u8, 255u8, 255u8, 255u8)
+    }
+    .Export {
+        bgra: px,
+        width: composed.width.to_i32(),
+        height: composed.height.to_i32(),
+        save_file,
+        copy_clip,
+        save_as: false,
+    }
+}
+
+// ---- Unit & Integration Tests ----------------------------------------------
+
+priv fn make_solid_bgra(w: i32, h: i32, b: u8, g: u8, r: u8, a: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for _ in 0u64..n {
+        out.push(b)
+        out.push(g)
+        out.push(r)
+        out.push(a)
+    }
+    out
+}
+
+test "pin manager init" {
+    let m = app.pin.PinManager.new()
+    assert m.next_id == 1u64
+    assert m.count() == 0u64
+    assert !m.owns_hwnd(0u64)
+    assert !m.owns_hwnd(12345u64)
+}
+
+test "pin context menu conditional items" {
+    // Lone unzoomed pin: copy, save, sep, annotate, sep, close, close_all = 7 items
+    let lone = app.pin.build_pin_context_menu(false, false, false, false)
+    assert lone.items.len() == 7u64
+    assert lone.items[0].id == app.pin.MENU_COPY
+    assert lone.items[3].id == app.pin.MENU_ANNOTATE
+
+    // Grouped + zoomed + pending snap: +3 items = 10 items
+    let full = app.pin.build_pin_context_menu(false, true, true, true)
+    assert full.items.len() == 10u64
+    assert full.items[4].id == app.pin.MENU_STITCH
+    assert full.items[5].id == app.pin.MENU_DETACH
+    assert full.items[6].id == app.pin.MENU_ACTUAL_SIZE
+
+    // Editing mode: copy, save, sep, finish_edit, cancel_edit, sep, close, close_all = 8 items
+    let ed = app.pin.build_pin_context_menu(true, true, true, true)
+    assert ed.items.len() == 8u64
+    assert ed.items[3].id == app.pin.MENU_FINISH_EDIT
+    assert ed.items[4].id == app.pin.MENU_CANCEL_EDIT
+}
+
+test "pin lifecycle zoom stitch detach annotate flatten and export" {
+    provide { native_render.RenderSys, native_sys.platform.PlatformSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+
+        let pm = app.pin.PinManager.new()
+        let settings = core.config.Settings.defaults()
+
+        // Add two adjacent 60x60 pins side by side: red at (100, 100), blue at (160, 100)
+        let red = make_solid_bgra(60, 60, 0u8, 0u8, 255u8, 255u8)
+        let blue = make_solid_bgra(60, 60, 255u8, 0u8, 0u8, 255u8)
+        let id1 = pm.add_pin(ren, red, 60, 60, 100, 100)
+        let id2 = pm.add_pin(ren, blue, 60, 60, 160, 100)
+        assert id1 == 1u64 && id2 == 2u64
+        assert pm.count() == 2u64
+        assert pm.owns_hwnd(pm.pins[0].hwnd)
+        assert pm.owns_hwnd(pm.pins[1].hwnd)
+
+        // Simulate pending snap of pin 2 against pin 1's right edge & confirm via Enter key
+        pm.pins[1].pending_snap = .Some(app.pin.PendingSnap { target_id: id1, side: .Right })
+        let enter_ev = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_KEY_DOWN,
+            win_handle: pm.pins[1].win_handle,
+            data1: app.pin.VK_RETURN,
+        }
+        let act_stitch = pm.handle_render_event(enter_ev, ren, settings)
+        assert act_stitch is .None
+        assert pm.pins[0].group == pm.pins[1].group
+
+        // Wheel zoom in on the linked group (both tiles scale together, keeping seam closed!)
+        let wheel_ev = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_WHEEL,
+            win_handle: pm.pins[0].win_handle,
+            x: 30.0,
+            y: 30.0,
+            data1: 120i64,
+        }
+        let _ = pm.handle_render_event(wheel_ev, ren, settings)
+        assert pm.pins[0].zoom > 1.05 && pm.pins[1].zoom > 1.05
+        assert editor.pin_snap.irect_right(pm.pins[0].client_rect) == pm.pins[1].client_rect.x
+
+        // Reset to 1:1 actual size
+        let _ = app.pin.dispatch_menu_cmd(mut pm, 0u64, app.pin.MENU_ACTUAL_SIZE, ren, settings)
+        assert std.f32.abs(pm.pins[0].zoom - 1.0) < 0.01
+
+        // Start cross-seam annotation edit via Ctrl+E -> opens non-activating PinToolbar!
+        let ctrl_e = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_KEY_DOWN,
+            win_handle: pm.pins[0].win_handle,
+            mods: native_render.UI_MOD_CTRL,
+            data1: app.pin.VK_E,
+        }
+        let _ = pm.handle_render_event(ctrl_e, ren, settings)
+        assert pm.edits.len() == 1u64
+        assert pm.owns_hwnd(pm.edits[0].toolbar_hwnd)
+
+        // Draw a green Rect straddling the seam across pin 0 and pin 1, plus a text mark!
+        pm.edits[0].edit.session.tool = .Rect
+        pm.edits[0].edit.session.stroke_argb = 0xFF00_FF00u32
+        let p_down = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_MOUSE_DOWN,
+            win_handle: pm.pins[0].win_handle,
+            x: 10.0,
+            y: 10.0,
+            button: 0u32,
+        }
+        let p_move = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_MOUSE_MOVE,
+            win_handle: pm.pins[0].win_handle,
+            x: 100.0,
+            y: 40.0,
+        }
+        let p_up = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_MOUSE_UP,
+            win_handle: pm.pins[0].win_handle,
+            x: 100.0,
+            y: 40.0,
+            button: 0u32,
+        }
+        let _ = pm.handle_render_event(p_down, ren, settings)
+        let _ = pm.handle_render_event(p_move, ren, settings)
+        let _ = pm.handle_render_event(p_up, ren, settings)
+        assert pm.edits[0].edit.session.elements.len() == 1u64
+
+        // Add live text draft via Text tool + WM_CHAR + Ctrl+C (auto-commits edit, flattens & exports!)
+        pm.edits[0].edit.session.tool = .Text
+        let t_down = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_MOUSE_DOWN,
+            win_handle: pm.pins[0].win_handle,
+            x: 15.0,
+            y: 20.0,
+            button: 0u32,
+        }
+        let _ = pm.handle_render_event(t_down, ren, settings)
+        assert pm.edits[0].edit.text.is_some()
+        let ch_ev = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_CHAR,
+            win_handle: pm.pins[0].win_handle,
+            data1: 0x41i64, // 'A'
+        }
+        let _ = pm.handle_render_event(ch_ev, ren, settings)
+
+        let ctrl_c = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_KEY_DOWN,
+            win_handle: pm.pins[0].win_handle,
+            mods: native_render.UI_MOD_CTRL,
+            data1: app.pin.VK_C,
+        }
+        let exp = pm.handle_render_event(ctrl_c, ren, settings)
+        assert pm.edits.is_empty()
+        // Verify cross-seam green rect landed on BOTH pin 0 and pin 1 native pixels!
+        let g0: u64 = 0
+        for p in 0u64..(60u64 * 60u64) {
+            let off = p * 4u64
+            if pm.pins[0].pixels[off + 1u64] > 180u8 && pm.pins[0].pixels[off + 2u64] < 100u8 {
+                g0 += 1u64
+            }
+        }
+        let g1: u64 = 0
+        for p in 0u64..(60u64 * 60u64) {
+            let off = p * 4u64
+            if pm.pins[1].pixels[off + 1u64] > 180u8 && pm.pins[1].pixels[off] < 100u8 {
+                g1 += 1u64
+            }
+        }
+        assert g0 > 20u64 && g1 > 20u64
+        match exp {
+            .Export { bgra, width, height, save_file, copy_clip, save_as } => {
+                assert width == 120 && height == 60
+                assert !save_file && copy_clip && !save_as
+                assert bgra.len() == (120u64 * 60u64 * 4u64)
+            }
+            .None => assert false
+        }
+
+        // Verify PinToolbar click interactions: open edit, toggle color popup, pick swatch, cancel edit
+        let _ = pm.handle_render_event(ctrl_e, ren, settings)
+        assert pm.edits.len() == 1u64
+        let tb_h = pm.edits[0].toolbar_handle
+        let raw_s = native_render.RenderSys.win_dpi_scale(tb_h)
+        let s = if raw_s < 0.01 { 1.0 } else { raw_s }
+        let lay = editor.toolbar.pin_toolbar_layout(pm.edits[0].visible_items.len())
+        // Click COLOR button (index 6 in default 12-item PIN_ITEMS)
+        let bar_phys = core.geom.Rect {
+            x: lay.bar_x.to_f32() * s,
+            y: lay.bar_y.to_f32() * s,
+            w: lay.bar_w.to_f32() * s,
+            h: lay.bar_h.to_f32() * s,
+        }
+        let col_r = editor.toolbar.item_rect(bar_phys, 6u64, pm.edits[0].visible_items.len())
+        let click_col = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN_TOOLBAR,
+            kind: native_render.UI_EV_MOUSE_DOWN,
+            win_handle: tb_h,
+            x: col_r.x + col_r.w * 0.5,
+            y: col_r.y + col_r.h * 0.5,
+            button: 0u32,
+        }
+        let _ = pm.handle_render_event(click_col, ren, settings)
+        assert pm.edits[0].edit.color_open
+
+        // Click CANCEL button (last item, index 11) -> closes edit session cleanly
+        let can_r = editor.toolbar.item_rect(bar_phys, 11u64, pm.edits[0].visible_items.len())
+        let click_can = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN_TOOLBAR,
+            kind: native_render.UI_EV_MOUSE_DOWN,
+            win_handle: tb_h,
+            x: can_r.x + can_r.w * 0.5,
+            y: can_r.y + can_r.h * 0.5,
+            button: 0u32,
+        }
+        let _ = pm.handle_render_event(click_can, ren, settings)
+        assert pm.edits.is_empty()
+
+        // Ctrl+D detaches pin 1 back into its own group, then Esc closes only pin 1
+        let ctrl_d = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_KEY_DOWN,
+            win_handle: pm.pins[1].win_handle,
+            mods: native_render.UI_MOD_CTRL,
+            data1: app.pin.VK_D,
+        }
+        let _ = pm.handle_render_event(ctrl_d, ren, settings)
+        assert pm.pins[0].group != pm.pins[1].group
+
+        let esc_ev = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_KEY_DOWN,
+            win_handle: pm.pins[1].win_handle,
+            data1: app.pin.VK_ESCAPE,
+        }
+        let _ = pm.handle_render_event(esc_ev, ren, settings)
+        assert pm.count() == 1u64
+
+        pm.close_all(ren)
+        assert pm.count() == 0u64
+        native_render.RenderSys.shutdown(ren)
+    }
+}
+
+test "staircase pin group png keeps transparent notch and clipboard flattens white" {
+    provide { native_render.RenderSys, native_sys.platform.PlatformSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+        let pm = app.pin.PinManager.new()
+        let settings = core.config.Settings.defaults()
+
+        // L-shaped staircase: (100,100, 40x40) and (140,120, 40x40) -> top-right (40..80, 0..20) is empty notch!
+        let a = make_solid_bgra(40, 40, 10u8, 20u8, 240u8, 255u8)
+        let b = make_solid_bgra(40, 40, 240u8, 20u8, 10u8, 255u8)
+        let id1 = pm.add_pin(ren, a, 40, 40, 100, 100)
+        let _ = pm.add_pin(ren, b, 40, 40, 140, 120)
+        pm.pins[1].pending_snap = .Some(app.pin.PendingSnap { target_id: id1, side: .Right })
+        app.pin.confirm_stitch(mut pm, 1u64, ren)
+        assert pm.pins[0].group == pm.pins[1].group
+
+        // Ctrl+S (PNG) -> empty notch pixel at (60, 5) must stay alpha == 0
+        let ctrl_s = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_KEY_DOWN,
+            win_handle: pm.pins[0].win_handle,
+            mods: native_render.UI_MOD_CTRL,
+            data1: app.pin.VK_S,
+        }
+        match pm.handle_render_event(ctrl_s, ren, settings) {
+            .Export { bgra, width, height, save_file, copy_clip, .. } => {
+                assert width == 80 && height == 60 && save_file && !copy_clip
+                let off = (5u64 * 80u64 + 60u64) * 4u64
+                assert bgra[off + 3u64] == 0u8
+            }
+            .None => assert false
+        }
+
+        // Ctrl+C (Clipboard CF_DIB) -> empty notch pixel at (60, 5) must be opaque white (255,255,255,255)
+        let ctrl_c = native_render.UiEvent {
+            win_kind: native_render.WIN_PIN,
+            kind: native_render.UI_EV_KEY_DOWN,
+            win_handle: pm.pins[0].win_handle,
+            mods: native_render.UI_MOD_CTRL,
+            data1: app.pin.VK_C,
+        }
+        match pm.handle_render_event(ctrl_c, ren, settings) {
+            .Export { bgra, width, height, save_file, copy_clip, .. } => {
+                assert width == 80 && height == 60 && !save_file && copy_clip
+                let off = (5u64 * 80u64 + 60u64) * 4u64
+                assert bgra[off] == 255u8 && bgra[off + 1u64] == 255u8 && bgra[off + 2u64] == 255u8 && bgra[off + 3u64] == 255u8
+            }
+            .None => assert false
+        }
+
+        pm.close_all(ren)
+        native_render.RenderSys.shutdown(ren)
+    }
+}

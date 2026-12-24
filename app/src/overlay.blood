@@ -1,0 +1,3131 @@
+namespace app.overlay
+
+// Cached single-HWND DirectComposition freeze overlay state machine & D2D1 renderer.
+// Full UX parity with `crates/zshot/src/overlay/mod.rs` (including stale-overlay re-hide guard):
+// - Window-snap hover & click-select, drag-select, copy_only instant confirm
+// - 8-handle resize & move, dynamic cursors, 15x15 GPU magnifier + coord/RGB/HEX pill
+// - 30fps clockwise marching ants, customizable light toolbar + color/stroke/mosaic popovers
+// - 5 annotation tools (Rect, Arrow, Pen, Mosaic, Text w/ Win32 CJK IME) + Select + Undo/Redo/Clear
+// - Pixel-exact export baking via `editor.raster.apply_annotations_with_bitmaps` + `native_render.raster_text`
+// - Scrollable OCR & AI Translate floating result panel (copy + translate + close)
+// - 450ms persistent live long-capture with SetWindowRgn cutout + focus_window_under + Stitcher (16384px cap)
+
+pub const TIMER_ANTS: u32 = 1
+pub const TIMER_LONG_CAPTURE: u32 = 2
+
+priv const ANTS_INTERVAL_MS: u32 = 33
+priv const LONG_POLL_INTERVAL_MS: u32 = 450
+priv const LONG_MAX_HEIGHT: u64 = 16384
+
+priv const MIN_RECT: f32 = 5.0
+priv const MAG_SIZE_LOGICAL: f32 = 150.0
+priv const MAG_ZOOM_LOGICAL: f32 = 10.0
+
+priv const PANEL_W: f32 = 320.0
+priv const PANEL_MAX_H: f32 = 260.0
+priv const PANEL_CHROME: f32 = 48.0
+priv const PANEL_ACTIONS_H: f32 = 34.0
+priv const PANEL_MIN_BODY_H: f32 = 48.0
+priv const PANEL_MARGIN: f32 = 4.0
+
+priv const VK_BACK: i64 = 0x08
+priv const VK_RETURN: i64 = 0x0D
+priv const VK_ESCAPE: i64 = 0x1B
+priv const VK_DELETE: i64 = 0x2E
+priv const VK_C: i64 = 0x43
+priv const VK_S: i64 = 0x53
+priv const VK_Y: i64 = 0x59
+priv const VK_Z: i64 = 0x5A
+
+priv const STROKE_PRESETS: [f32; 5] = [2.0, 4.0, 6.0, 8.0, 12.0]
+priv const MOSAIC_PRESETS: [u32; 5] = [8u32, 12u32, 16u32, 24u32, 32u32]
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Idle
+    Selecting
+    Active
+    LongCapturing
+}
+
+pub enum OverlayAction {
+    None
+    Cancel
+    Export {
+        bgra: Vec<u8>
+        width: i32
+        height: i32
+        save_file: bool
+        copy_clip: bool
+        save_as: bool
+    }
+    Pin {
+        bgra: Vec<u8>
+        width: i32
+        height: i32
+        screen_x: i32
+        screen_y: i32
+    }
+    RequestOcr {
+        bgra: Vec<u8>
+        width: i32
+        height: i32
+    }
+    RequestTranslate {
+        text: str
+    }
+}
+
+priv struct ResultPanel {
+    title: str = ""
+    body: str = ""
+    busy: bool = false
+    scroll_y: f32 = 0.0
+    is_ocr: bool = false
+}
+
+priv struct CachedMaskRuns {
+    element_id: u64 = 0
+    stroke: u32 = 0
+    runs: Vec<native_render.RunC> = []
+}
+
+@derive(Copy)
+priv struct PopoverLayout {
+    bounds: core.geom.Rect = core.geom.Rect {}
+    swatch_row_y: f32 = 0.0
+    size_row_y: f32 = 0.0
+    chip_w: f32 = 0.0
+    chip_h: f32 = 0.0
+    chip_gap: f32 = 0.0
+    chip_x0: f32 = 0.0
+}
+
+priv struct PanelLayout {
+    bounds: core.geom.Rect = core.geom.Rect {}
+    body_rect: core.geom.Rect = core.geom.Rect {}
+    close_rect: core.geom.Rect = core.geom.Rect {}
+    copy_rect: core.geom.Rect = core.geom.Rect {}
+    translate_rect: core.geom.Rect = core.geom.Rect {}
+    has_actions: bool = false
+}
+
+@derive(Copy)
+priv struct LongBarLayout {
+    bounds: core.geom.Rect = core.geom.Rect {}
+    finish_rect: core.geom.Rect = core.geom.Rect {}
+    cancel_rect: core.geom.Rect = core.geom.Rect {}
+}
+
+pub struct OverlayState {
+    pub phase: app.overlay.Phase = .Idle
+    pub visible: bool = false
+    pub hidden: bool = true
+    pub selection: core.geom.Rect = core.geom.Rect {}
+
+    priv win_handle: u64 = 0
+    priv hwnd_val: u64 = 0
+    priv frame_handle: u64 = 0
+    priv origin_x: i32 = 0
+    priv origin_y: i32 = 0
+    priv freeze_w: u32 = 0
+    priv freeze_h: u32 = 0
+    priv dpi_scale: f32 = 1.0
+    priv first_frame: bool = false
+    priv elapsed_s: f32 = 0.0
+
+    priv copy_only: bool = false
+    priv has_sel: bool = false
+    priv from_drag: bool = false
+    priv down: bool = false
+    priv down_pt: core.geom.Point = core.geom.Point {}
+    priv mouse: core.geom.Point = core.geom.Point {}
+    priv hover: Option<core.geom.Rect> = .None
+    priv hit: core.geom.SelectionHitKind = .Outside
+    priv sel_at_press: core.geom.Rect = core.geom.Rect {}
+
+    priv snap_windows: Vec<core.geom.Rect> = []
+    priv monitor_rects: Vec<core.geom.Rect> = []
+    priv hidden_toolbar_items: Vec<str> = []
+    priv hovered_toolbar_id: Option<str> = .None
+
+    priv editor: editor.document.Session
+    priv text_edit: Option<editor.document.TextDraft> = .None
+    priv color_open: bool = false
+    priv rmb_consumed: bool = false
+    priv last_cursor: u32 = 0
+
+    // Cached coverage runs & mosaic tiles (avoid recomputing on 30fps marching-ants ticks)
+    priv mask_cache_els: Vec<editor.document.Element> = []
+    priv mask_cache_runs: Vec<app.overlay.CachedMaskRuns> = []
+    priv mosaic_tiles: Vec<editor.raster.MosaicTile> = []
+    priv mosaic_dirty: bool = false
+
+    // Floating OCR / Translate panel
+    priv panel: Option<app.overlay.ResultPanel> = .None
+    priv pending_translate_after_ocr: bool = false
+    priv queued_translate_text: Option<str> = .None
+
+    // Active 450ms long-capture session
+    priv long_active: bool = false
+    priv long_maxed: bool = false
+    priv long_live: u64 = 0
+    priv long_mon_x: i32 = 0
+    priv long_mon_y: i32 = 0
+    priv long_abs_x: i32 = 0
+    priv long_abs_y: i32 = 0
+    priv long_w: u32 = 0
+    priv long_h: u32 = 0
+    priv long_status: str = ""
+    priv long_stitcher: Option<editor.longcapture.Stitcher> = .None
+    priv long_prev_gray: Vec<u8> = []
+
+    // Persistent draw list (zero per-frame Vec realloc churn)
+    priv dl: native_render.DrawList = native_render.DrawList {}
+}
+
+pub fn OverlayState.new() -> app.overlay.OverlayState {
+    app.overlay.OverlayState {
+        editor: editor.document.Session.new(),
+        dl: native_render.DrawList.new(),
+    }
+}
+
+pub fn OverlayState.is_open(s: app.overlay.OverlayState) -> bool {
+    s.visible && !s.hidden && !(s.phase is .Idle)
+}
+
+pub fn OverlayState.hwnd(s: app.overlay.OverlayState) -> u64 {
+    s.hwnd_val
+}
+
+pub fn OverlayState.ensure_window(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+) -> u64 needs { native_render.RenderSys } {
+    if s.win_handle == 0u64 && ren != 0u64 {
+        s.win_handle = native_render.RenderSys.overlay_create(ren)
+        if s.win_handle != 0u64 {
+            s.hwnd_val = native_render.RenderSys.overlay_hwnd(s.win_handle)
+        }
+    }
+    s.win_handle
+}
+
+pub fn OverlayState.begin_shot(
+    mut s: app.overlay.OverlayState,
+    cap: u64,
+    ren: u64,
+    copy_only: bool,
+    settings: core.config.Settings,
+    snap_windows: Vec<core.geom.IRect>,
+    capture_result: native_sys.capture.FrameInfo,
+) -> bool needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+    native_sys.platform.PlatformSys,
+} {
+    if ren == 0u64 || capture_result.width == 0u32 || capture_result.height == 0u32 {
+        return false
+    }
+    let ov = s.ensure_window(ren)
+    if ov == 0u64 {
+        return false
+    }
+
+    // Tear down any leftover long-capture session or previous capture frame handle
+    // before `overlay_show_freeze`, clearing `s.frame_handle` first so a failure
+    // never retains the caller's frame handle (avoiding double-free).
+    stop_long_capture_resources(mut s, cap)
+    if s.frame_handle != 0u64 && s.frame_handle != capture_result.frame_handle {
+        native_sys.capture.CaptureSys.release_frame(s.frame_handle)
+    }
+    s.frame_handle = 0u64
+
+    let shown = native_render.RenderSys.overlay_show_freeze(
+        ren,
+        ov,
+        capture_result.sdr_texture,
+        capture_result.origin_x,
+        capture_result.origin_y,
+        capture_result.width.to_i32(),
+        capture_result.height.to_i32(),
+    )
+    if shown == 0i32 {
+        if s.visible {
+            native_render.RenderSys.win_kill_timer(ov, TIMER_ANTS)
+            native_render.RenderSys.win_kill_timer(ov, TIMER_LONG_CAPTURE)
+        }
+        s.visible = false
+        s.hidden = true
+        s.phase = .Idle
+        return false
+    }
+
+    s.frame_handle = capture_result.frame_handle
+    s.origin_x = capture_result.origin_x
+    s.origin_y = capture_result.origin_y
+    s.freeze_w = capture_result.width
+    s.freeze_h = capture_result.height
+
+    let raw_scale = native_render.RenderSys.win_dpi_scale(ov)
+    s.dpi_scale = if raw_scale < 0.5 { 1.0 } else { raw_scale }
+
+    // Cache capture-relative monitor bounds once per shot.
+    s.monitor_rects.clear()
+    if cap != 0u64 {
+        let mons: [native_sys.capture.MonitorInfo; 16] = [native_sys.capture.MonitorInfo {}; 16]
+        let mcount = native_sys.capture.CaptureSys.enum_monitors(cap, mut mons)
+        for i in 0u64..mcount {
+            let m = mons[i]
+            s.monitor_rects.push(core.geom.Rect {
+                x: (m.x - s.origin_x).to_f32(),
+                y: (m.y - s.origin_y).to_f32(),
+                w: m.w.to_f32(),
+                h: m.h.to_f32(),
+            })
+        }
+    }
+
+    // Shift absolute screen snap-window rects into capture-relative physical pixels.
+    s.snap_windows.clear()
+    for w in snap_windows {
+        if w.w > 5i32 && w.h > 5i32 {
+            s.snap_windows.push(core.geom.Rect {
+                x: (w.x - s.origin_x).to_f32(),
+                y: (w.y - s.origin_y).to_f32(),
+                w: w.w.to_f32(),
+                h: w.h.to_f32(),
+            })
+        }
+    }
+
+    // Snapshot annotation defaults & hidden toolbar items for this shot.
+    let ann = settings.screenshot.annotation
+    s.editor = editor.document.Session.with_defaults(
+        ann.stroke_argb(),
+        ann.clamped_stroke_width(),
+        ann.clamped_mosaic_block(),
+    )
+    s.hidden_toolbar_items = settings.screenshot.hidden_toolbar_items.clone()
+    s.copy_only = copy_only
+
+    s.phase = .Selecting
+    s.visible = true
+    s.hidden = false
+    s.selection = core.geom.Rect {}
+    s.has_sel = false
+    s.from_drag = false
+    s.down = false
+    s.hit = .Outside
+    s.text_edit = .None
+    s.color_open = false
+    s.rmb_consumed = false
+    s.panel = .None
+    s.pending_translate_after_ocr = false
+    s.queued_translate_text = .None
+    s.hovered_toolbar_id = .None
+    s.mask_cache_els.clear()
+    s.mask_cache_runs.clear()
+    s.mosaic_tiles.clear()
+    s.mosaic_dirty = false
+    s.elapsed_s = 0.0
+    s.first_frame = true
+
+    // Seed mouse from real Win32 cursor position shifted into capture-relative physical pixels.
+    let cur = native_sys.platform.PlatformSys.cursor_pos()
+    let max_x = if s.freeze_w > 1u32 { (s.freeze_w - 1u32).to_f32() } else { 0.0 }
+    let max_y = if s.freeze_h > 1u32 { (s.freeze_h - 1u32).to_f32() } else { 0.0 }
+    let mx = (cur.x - s.origin_x).to_f32()
+    let my = (cur.y - s.origin_y).to_f32()
+    s.mouse = core.geom.Point {
+        x: if mx < 0.0 { 0.0 } else if mx > max_x { max_x } else { mx },
+        y: if my < 0.0 { 0.0 } else if my > max_y { max_y } else { my },
+    }
+    s.down_pt = s.mouse
+    s.hover = hit_window(s.snap_windows.view_of(), s.mouse)
+
+    s.last_cursor = native_render.CURSOR_CROSS
+    native_render.RenderSys.overlay_set_cursor(ov, native_render.CURSOR_CROSS)
+    let _ = native_render.RenderSys.win_set_timer(ov, TIMER_ANTS, ANTS_INTERVAL_MS)
+
+    s.render_frame(ren, settings)
+    true
+}
+
+pub fn OverlayState.hide(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+    cap: u64,
+) needs { native_render.RenderSys, native_sys.capture.CaptureSys } {
+    stop_long_capture_resources(mut s, cap)
+    if s.win_handle != 0u64 {
+        native_render.RenderSys.win_kill_timer(s.win_handle, TIMER_ANTS)
+        native_render.RenderSys.win_kill_timer(s.win_handle, TIMER_LONG_CAPTURE)
+        native_render.RenderSys.overlay_set_cutout(s.win_handle, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32)
+        if ren != 0u64 {
+            native_render.RenderSys.overlay_hide(ren, s.win_handle)
+        }
+    }
+    if s.frame_handle != 0u64 {
+        native_sys.capture.CaptureSys.release_frame(s.frame_handle)
+        s.frame_handle = 0u64
+    }
+    s.visible = false
+    s.hidden = true
+    s.phase = .Idle
+    s.down = false
+    s.has_sel = false
+    s.color_open = false
+    s.text_edit = .None
+    s.panel = .None
+    s.pending_translate_after_ocr = false
+    s.queued_translate_text = .None
+    s.hovered_toolbar_id = .None
+    s.mask_cache_els.clear()
+    s.mask_cache_runs.clear()
+    s.mosaic_tiles.clear()
+    s.mosaic_dirty = false
+}
+
+pub fn OverlayState.set_ocr_result(
+    mut s: app.overlay.OverlayState,
+    text: str,
+    err: str,
+    ren: u64,
+    settings: core.config.Settings,
+) needs { native_render.RenderSys } {
+    if !s.visible {
+        return
+    }
+    if s.pending_translate_after_ocr {
+        s.pending_translate_after_ocr = false
+        if !err.is_empty() {
+            s.panel = .Some(app.overlay.ResultPanel {
+                title: "翻译失败",
+                body: err.clone(),
+                busy: false,
+                scroll_y: 0.0,
+                is_ocr: false,
+            })
+        } else if text.trim().is_empty() {
+            s.panel = .Some(app.overlay.ResultPanel {
+                title: "翻译失败",
+                body: "未识别到文字",
+                busy: false,
+                scroll_y: 0.0,
+                is_ocr: false,
+            })
+        } else {
+            s.queued_translate_text = .Some(text.clone())
+            s.panel = .Some(app.overlay.ResultPanel {
+                title: "翻译",
+                body: "翻译中…",
+                busy: true,
+                scroll_y: 0.0,
+                is_ocr: false,
+            })
+        }
+    } else if !err.is_empty() {
+        s.panel = .Some(app.overlay.ResultPanel {
+            title: "识别失败",
+            body: err.clone(),
+            busy: false,
+            scroll_y: 0.0,
+            is_ocr: false,
+        })
+    } else if text.trim().is_empty() {
+        s.panel = .Some(app.overlay.ResultPanel {
+            title: "文字识别",
+            body: "未识别到文字",
+            busy: false,
+            scroll_y: 0.0,
+            is_ocr: false,
+        })
+    } else {
+        s.panel = .Some(app.overlay.ResultPanel {
+            title: "文字识别",
+            body: text.clone(),
+            busy: false,
+            scroll_y: 0.0,
+            is_ocr: true,
+        })
+    }
+    s.render_frame(ren, settings)
+}
+
+pub fn OverlayState.set_translate_result(
+    mut s: app.overlay.OverlayState,
+    text: str,
+    err: str,
+    ren: u64,
+    settings: core.config.Settings,
+) needs { native_render.RenderSys } {
+    if !s.visible {
+        return
+    }
+    s.pending_translate_after_ocr = false
+    s.queued_translate_text = .None
+    if !err.is_empty() {
+        s.panel = .Some(app.overlay.ResultPanel {
+            title: "翻译失败",
+            body: err.clone(),
+            busy: false,
+            scroll_y: 0.0,
+            is_ocr: false,
+        })
+    } else {
+        s.panel = .Some(app.overlay.ResultPanel {
+            title: "翻译",
+            body: text.clone(),
+            busy: false,
+            scroll_y: 0.0,
+            is_ocr: false,
+        })
+    }
+    s.render_frame(ren, settings)
+}
+
+pub fn OverlayState.tick_timer(
+    mut s: app.overlay.OverlayState,
+    timer_id: u64,
+    ren: u64,
+    cap: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs { native_render.RenderSys, native_sys.capture.CaptureSys } {
+    if !s.visible || s.phase is .Idle {
+        return .None
+    }
+
+    // Drain any OCR -> Translate chained request automatically.
+    if s.queued_translate_text.is_some() {
+        let taken = std.mem.replace(mut s.queued_translate_text, .None)
+        if taken is .Some(txt) {
+            return .RequestTranslate { text: txt }
+        }
+    }
+
+    if timer_id == TIMER_ANTS.to_u64() {
+        s.elapsed_s += 0.033
+        s.render_frame(ren, settings)
+        return .None
+    }
+
+    if timer_id == TIMER_LONG_CAPTURE.to_u64() && s.phase is .LongCapturing {
+        let updated = poll_long_capture_step(mut s, cap)
+        if updated {
+            s.render_frame(ren, settings)
+        }
+        return .None
+    }
+
+    .None
+}
+
+pub fn OverlayState.handle_render_event(
+    mut s: app.overlay.OverlayState,
+    ev: native_render.UiEvent,
+    ren: u64,
+    cap: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+    native_sys.platform.PlatformSys,
+} {
+    if ev.win_kind != native_render.WIN_OVERLAY {
+        return .None
+    }
+    if s.win_handle != 0u64 && ev.win_handle != 0u64 && ev.win_handle != s.win_handle {
+        return .None
+    }
+
+    // Stale-overlay re-hide guard (matches uncommitted git diff in Rust overlay/mod.rs).
+    if !s.visible {
+        if s.win_handle != 0u64 {
+            let hw_vis = native_render.RenderSys.overlay_is_visible(s.win_handle) != 0i32
+            if should_rehide_stale_overlay(s.visible, s.hidden, hw_vis) && ren != 0u64 {
+                native_render.RenderSys.overlay_hide(ren, s.win_handle)
+            }
+        }
+        return .None
+    }
+
+    if ev.kind == native_render.UI_EV_TIMER {
+        return s.tick_timer(ev.data1.to_u64(), ren, cap, settings)
+    }
+
+    if ev.kind == native_render.UI_EV_CLOSE {
+        s.hide(ren, cap)
+        return .Cancel
+    }
+
+    if ev.kind == native_render.UI_EV_MOUSE_MOVE {
+        return on_mouse_move(mut s, ev, ren, cap, settings)
+    }
+
+    if ev.kind == native_render.UI_EV_MOUSE_DOWN {
+        return on_mouse_down(mut s, ev, ren, cap, settings)
+    }
+
+    if ev.kind == native_render.UI_EV_MOUSE_UP {
+        return on_mouse_up(mut s, ev, ren, cap, settings)
+    }
+
+    if ev.kind == native_render.UI_EV_MOUSE_DBLCLK {
+        if ev.button == 0u32
+            && s.phase is .Active
+            && s.has_sel
+            && s.text_edit.is_none()
+            && s.editor.tool is .Select
+        {
+            let pt = core.geom.Point { x: ev.x, y: ev.y }
+            let in_bar = if toolbar_geom(s) is .Some(b) { b.contains(pt) } else { false }
+            let in_pop = if popover_layout(s) is .Some(p) { p.bounds.contains(pt) } else { false }
+            let in_panel = if panel_layout(s) is .Some(p) { p.bounds.contains(pt) } else { false }
+            if s.selection.contains(pt) && !in_bar && !in_pop && !in_panel {
+                return confirm_export(mut s, ren, cap, false, true, false)
+            }
+        }
+        return .None
+    }
+
+    if ev.kind == native_render.UI_EV_WHEEL {
+        return on_wheel(mut s, ev, ren, settings)
+    }
+
+    if ev.kind == native_render.UI_EV_KEY_DOWN {
+        return on_key_down(mut s, ev, ren, cap, settings)
+    }
+
+    if ev.kind == native_render.UI_EV_CHAR {
+        return on_char(mut s, ev, ren, settings)
+    }
+
+    if ev.kind == native_render.UI_EV_IME_PREEDIT {
+        return on_ime_preedit(mut s, ren, settings)
+    }
+
+    if ev.kind == native_render.UI_EV_IME_COMMIT {
+        return on_ime_commit(mut s, ren, settings)
+    }
+
+    .None
+}
+
+// --- Pure Helpers & Layout Math ---
+
+// Exact parity with uncommitted Rust fix `overlay/mod.rs::should_rehide_stale_overlay`.
+priv fn should_rehide_stale_overlay(visible: bool, hidden: bool, hwnd_visible: bool) -> bool {
+    !visible && hidden && hwnd_visible
+}
+
+// Complete / Enter defaults to clipboard only (`save_file = false, copy_clip = true`).
+priv fn complete_export_flags() -> (bool, bool) {
+    (false, true)
+}
+
+// Pulls the long-capture click-through cutout clear of the floating long-capture bar
+// so the bar's 完成/取消 buttons stay visible and clickable even on full-screen selections.
+priv fn hole_clear_of_bar(hole: core.geom.IRect, bar_top: i32, bar_bottom: i32) -> core.geom.IRect {
+    let top = hole.y
+    let bottom = hole.y + hole.h
+    if bar_bottom <= top || bar_top >= bottom {
+        return hole
+    }
+    let mid = (top + bottom) / 2i32
+    if bar_top < mid {
+        let new_top = if bar_bottom < bottom { bar_bottom } else { bottom }
+        core.geom.IRect { x: hole.x, y: new_top, w: hole.w, h: bottom - new_top }
+    } else {
+        let new_bottom = if bar_top > top { bar_top } else { top }
+        core.geom.IRect { x: hole.x, y: top, w: hole.w, h: new_bottom - top }
+    }
+}
+
+// Encodes a Unicode scalar codepoint (`WM_CHAR`) to a UTF-8 `str`.
+priv fn encode_utf8_scalar(cp: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    b.to_str() ?? ""
+}
+
+priv fn hit_window(windows: [core.geom.Rect], p: core.geom.Point) -> Option<core.geom.Rect> {
+    for w in windows {
+        if w.contains(p) {
+            return .Some(w)
+        }
+    }
+    .None
+}
+
+priv fn current_rect(s: app.overlay.OverlayState) -> Option<core.geom.Rect> {
+    if (s.phase is .Active | .LongCapturing) && s.has_sel {
+        return .Some(s.selection)
+    }
+    if s.down && s.has_sel && s.selection.w > MIN_RECT {
+        return .Some(s.selection)
+    }
+    s.hover
+}
+
+priv fn active_monitor_rect(s: app.overlay.OverlayState) -> core.geom.Rect {
+    let cx = if s.has_sel { s.selection.x + s.selection.w * 0.5 } else { s.mouse.x }
+    let cy = if s.has_sel { s.selection.y + s.selection.h * 0.5 } else { s.mouse.y }
+    for m in s.monitor_rects {
+        if cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h {
+            return m
+        }
+    }
+    core.geom.Rect {
+        x: 0.0,
+        y: 0.0,
+        w: s.freeze_w.to_f32(),
+        h: s.freeze_h.to_f32(),
+    }
+}
+
+priv fn visible_toolbar_items(s: app.overlay.OverlayState) -> Vec<str> {
+    editor.toolbar.visible_phase1_items(s.hidden_toolbar_items.view_of())
+}
+
+priv fn toolbar_geom(s: app.overlay.OverlayState) -> Option<core.geom.Rect> {
+    if !(s.phase is .Active) || !s.has_sel {
+        return .None
+    }
+    let items = visible_toolbar_items(s)
+    let (bw, bh) = editor.toolbar.bar_size(items.len())
+    let sc = s.dpi_scale.to_f64()
+    let pos = editor.toolbar.place_toolbar(
+        s.selection,
+        bw * sc,
+        bh * sc,
+        active_monitor_rect(s),
+        editor.toolbar.ANCHOR_GAP * sc,
+    )
+    .Some(core.geom.Rect {
+        x: pos.x,
+        y: pos.y,
+        w: (bw * sc).to_f32(),
+        h: (bh * sc).to_f32(),
+    })
+}
+
+priv fn hit_toolbar_item(s: app.overlay.OverlayState, p: core.geom.Point) -> Option<str> {
+    let .Some(geom) = toolbar_geom(s) else { return .None }
+    let items = visible_toolbar_items(s)
+    editor.toolbar.toolbar_item_at(p, geom, items.view_of())
+}
+
+priv fn popover_layout(s: app.overlay.OverlayState) -> Option<app.overlay.PopoverLayout> {
+    if !s.color_open || !(s.phase is .Active) {
+        return .None
+    }
+    let .Some(bar) = toolbar_geom(s) else { return .None }
+    let items = visible_toolbar_items(s)
+    let color_idx: u64 = for i in 0u64..items.len() {
+        if items[i] == editor.toolbar.COLOR {
+            break i
+        }
+    } else {
+        return .None
+    }
+
+    let sc = s.dpi_scale
+    let sc64 = sc.to_f64()
+    let (sw_l, sh_l) = editor.toolbar.swatches_size(editor.theme.SWATCH_COUNT)
+    let chip_h = 24.0 * sc
+    let pad = editor.toolbar.PAD.to_f32() * sc
+    let row_gap = 6.0 * sc
+    let pop_w = (sw_l * sc64).to_f32()
+    let pop_h = (sh_l * sc64).to_f32() + row_gap + chip_h
+
+    let btn_r = editor.toolbar.item_rect(bar, color_idx, items.len())
+    let btn_cx = (btn_r.x + btn_r.w * 0.5).to_f64()
+    let pos = editor.toolbar.place_swatches(
+        btn_cx,
+        bar,
+        pop_w.to_f64(),
+        pop_h.to_f64(),
+        active_monitor_rect(s),
+        editor.toolbar.ANCHOR_GAP * sc64,
+    )
+
+    let chip_gap = 6.0 * sc
+    let inner_w = pop_w - pad * 2.0
+    let chip_w = (inner_w - chip_gap * 4.0) / 5.0
+    .Some(app.overlay.PopoverLayout {
+        bounds: core.geom.Rect { x: pos.x, y: pos.y, w: pop_w, h: pop_h },
+        swatch_row_y: pos.y + pad,
+        size_row_y: pos.y + (sh_l * sc64).to_f32() + row_gap - pad * 0.5,
+        chip_w,
+        chip_h,
+        chip_gap,
+        chip_x0: pos.x + pad,
+    })
+}
+
+priv fn panel_layout(s: app.overlay.OverlayState) -> Option<app.overlay.PanelLayout> {
+    let .Some(panel) = s.panel else { return .None }
+    let .Some(bar) = toolbar_geom(s) else { return .None }
+    let sc = s.dpi_scale
+    let sc64 = sc.to_f64()
+    let has_actions = !panel.busy && !panel.body.is_empty()
+    let chrome = (PANEL_CHROME + if has_actions { PANEL_ACTIONS_H } else { 0.0 }).to_f64() * sc64
+    let panel_w = PANEL_W.to_f64() * sc64
+    let mon = active_monitor_rect(s)
+    let place = editor.toolbar.place_panel(
+        bar,
+        s.selection,
+        panel_w,
+        chrome,
+        PANEL_MIN_BODY_H.to_f64() * sc64,
+        PANEL_MAX_H.to_f64() * sc64,
+        mon,
+        editor.toolbar.ANCHOR_GAP * sc64,
+        PANEL_MARGIN.to_f64() * sc64,
+    )
+
+    // Estimate wrapped body height cleanly so AboveBar hugs the toolbar without wasted space.
+    let line_h = 19.0 * sc
+    let chars_per_line = 20u64
+    let est_lines: u64 = 1u64
+    let line_chars: u64 = 0u64
+    for i in 0u64..panel.body.len() {
+        let ch = panel.body.byte(i)
+        if ch == '\n' {
+            est_lines += 1u64
+            line_chars = 0u64
+        } else if (ch & 0xC0u8) != 0x80u8 {
+            line_chars += 1u64
+            if line_chars >= chars_per_line {
+                est_lines += 1u64
+                line_chars = 0u64
+            }
+        }
+    }
+    let raw_body_h = est_lines.to_f32() * line_h + 8.0 * sc
+    let max_body_h = place.body_max_h.to_f32()
+    let min_body_h = 28.0 * sc
+    let body_h = if raw_body_h < min_body_h {
+        min_body_h
+    } else if raw_body_h > max_body_h {
+        max_body_h
+    } else {
+        raw_body_h
+    }
+
+    let pad = 10.0 * sc
+    let title_h = 22.0 * sc
+    let total_h = pad + title_h + 6.0 * sc + body_h + pad + (if has_actions { PANEL_ACTIONS_H * sc } else { 0.0 })
+    let gap = editor.toolbar.ANCHOR_GAP.to_f32() * sc
+    let y = match place.y {
+        .BelowBar => bar.y + bar.h + gap
+        .AboveBar => std.f32.max(bar.y - gap - total_h, mon.y + PANEL_MARGIN * sc)
+        .Top { y: top_y } => top_y.to_f32()
+    }
+
+    let x = place.x.to_f32()
+    let pw = panel_w.to_f32()
+    let close_sz = 22.0 * sc
+    let close_rect = core.geom.Rect {
+        x: x + pw - pad - close_sz,
+        y: y + pad - 1.0 * sc,
+        w: close_sz,
+        h: close_sz,
+    }
+    let body_rect = core.geom.Rect {
+        x: x + pad,
+        y: y + pad + title_h + 6.0 * sc,
+        w: pw - pad * 2.0,
+        h: body_h,
+    }
+    let btn_w = 56.0 * sc
+    let btn_h = 26.0 * sc
+    let btn_y = y + total_h - pad - btn_h
+    let copy_rect = core.geom.Rect {
+        x: x + pw - pad - btn_w,
+        y: btn_y,
+        w: btn_w,
+        h: btn_h,
+    }
+    let translate_rect = core.geom.Rect {
+        x: copy_rect.x - 8.0 * sc - btn_w,
+        y: btn_y,
+        w: btn_w,
+        h: btn_h,
+    }
+    .Some(app.overlay.PanelLayout {
+        bounds: core.geom.Rect { x, y, w: pw, h: total_h },
+        body_rect,
+        close_rect,
+        copy_rect,
+        translate_rect,
+        has_actions,
+    })
+}
+
+priv fn long_bar_layout(s: app.overlay.OverlayState) -> app.overlay.LongBarLayout {
+    let sc = s.dpi_scale
+    let sc64 = sc.to_f64()
+    let status_chars = std.text.char_count(s.long_status).to_f32()
+    let status_w = std.f32.max(status_chars * 13.0 * sc, 130.0 * sc)
+    let btn_w = 56.0 * sc
+    let btn_h = 28.0 * sc
+    let pad = 12.0 * sc
+    let gap = 8.0 * sc
+    let bar_w = pad + status_w + gap + btn_w + gap + btn_w + pad
+    let bar_h = editor.toolbar.H.to_f32() * sc
+
+    let pos = editor.toolbar.place_toolbar(
+        s.selection,
+        bar_w.to_f64(),
+        bar_h.to_f64(),
+        active_monitor_rect(s),
+        editor.toolbar.ANCHOR_GAP * sc64,
+    )
+    let btn_y = pos.y + (bar_h - btn_h) * 0.5
+    let cancel_x = pos.x + bar_w - pad - btn_w
+    let finish_x = cancel_x - gap - btn_w
+    app.overlay.LongBarLayout {
+        bounds: core.geom.Rect { x: pos.x, y: pos.y, w: bar_w, h: bar_h },
+        finish_rect: core.geom.Rect { x: finish_x, y: btn_y, w: btn_w, h: btn_h },
+        cancel_rect: core.geom.Rect { x: cancel_x, y: btn_y, w: btn_w, h: btn_h },
+    }
+}
+
+// --- Annotation Baking & Caches ---
+
+priv fn selection_physical_crop(s: app.overlay.OverlayState) -> Option<core.geom.IRect> {
+    let rect = if s.has_sel {
+        s.selection
+    } else {
+        let .Some(h) = s.hover else { return .None }
+        h
+    }
+    if rect.w < 2.0 || rect.h < 2.0 || s.freeze_w == 0u32 || s.freeze_h == 0u32 {
+        return .None
+    }
+    let from_drag = if s.has_sel { s.from_drag } else { false }
+    let phys = core.geom.physical_source_rect(
+        rect,
+        from_drag,
+        s.freeze_w.to_f32(),
+        s.freeze_h.to_f32(),
+        s.freeze_w.to_i32(),
+        s.freeze_h.to_i32(),
+    )
+    if phys.w < 2i32 || phys.h < 2i32 {
+        return .None
+    }
+    .Some(phys)
+}
+
+/// Reads the selected BGRA crop from GPU and bakes all committed annotations onto it
+/// so saved PNG / clipboard DIB / Pin / OCR match the live overlay preview pixel-for-pixel.
+priv fn bake_annotated_crop(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+    cap: u64,
+) -> Option<(Vec<u8>, core.geom.IRect)> needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+} {
+    editor.document.commit_text_draft(mut s.editor, mut s.text_edit)
+    let .Some(crop) = selection_physical_crop(s) else { return .None }
+    if cap == 0u64 || s.frame_handle == 0u64 {
+        return .None
+    }
+    let cw = crop.w.to_u32()
+    let ch = crop.h.to_u32()
+    let byte_len = cw.to_u64() * ch.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let got = native_sys.capture.CaptureSys.read_bgra_region(
+        cap,
+        s.frame_handle,
+        crop.x.to_u32(),
+        crop.y.to_u32(),
+        cw,
+        ch,
+        mut buf,
+    )
+    if got < byte_len {
+        return .None
+    }
+
+    if !s.editor.elements.is_empty() {
+        let bitmaps: Vec<editor.raster.TextBitmap> = []
+        for el in s.editor.elements {
+            if el.shape is .Text { text, font_size } {
+                let rt = native_render.raster_text(ren, text, font_size, el.stroke, 0u32)
+                if rt.width > 0u32 && rt.height > 0u32 && !rt.bgra.is_empty() {
+                    bitmaps.push(editor.raster.TextBitmap {
+                        element_id: el.id,
+                        width: rt.width,
+                        height: rt.height,
+                        pixels: rt.bgra,
+                    })
+                }
+            }
+        }
+        editor.raster.apply_annotations_with_bitmaps(
+            mut buf.slice_mut(0u64, buf.len()),
+            cw,
+            ch,
+            cw * 4u32,
+            crop.x.to_f64(),
+            crop.y.to_f64(),
+            s.editor.elements.view_of(),
+            bitmaps.view_of(),
+        )
+    }
+    .Some((buf, crop))
+}
+
+priv fn confirm_export(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+    cap: u64,
+    save_file: bool,
+    copy_clip: bool,
+    save_as: bool,
+) -> app.overlay.OverlayAction needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+} {
+    let .Some((bgra, crop)) = bake_annotated_crop(mut s, ren, cap) else {
+        return .None
+    }
+    s.hide(ren, cap)
+    .Export {
+        bgra,
+        width: crop.w,
+        height: crop.h,
+        save_file,
+        copy_clip,
+        save_as,
+    }
+}
+
+priv fn refresh_mask_cache(mut s: app.overlay.OverlayState) {
+    let vis = s.editor.visible()
+    if vis == s.mask_cache_els {
+        return
+    }
+    s.mask_cache_els = vis
+    s.mask_cache_runs.clear()
+    for el in s.mask_cache_els {
+        if editor.raster.element_mask(el) is .Some(mask) {
+            let eruns = mask.runs()
+            let cruns: Vec<native_render.RunC> = Vec.with_capacity(eruns.len())
+            for r in eruns {
+                cruns.push(native_render.RunC {
+                    y: r.y,
+                    x0: r.x0,
+                    x1: r.x1,
+                    alpha: r.alpha.to_u32(),
+                })
+            }
+            s.mask_cache_runs.push(app.overlay.CachedMaskRuns {
+                element_id: el.id,
+                stroke: el.stroke,
+                runs: cruns,
+            })
+        }
+    }
+}
+
+priv fn refresh_mosaic_cache(
+    mut s: app.overlay.OverlayState,
+    cap: u64,
+) needs { native_sys.capture.CaptureSys } {
+    if !s.mosaic_dirty {
+        return
+    }
+    s.mosaic_dirty = false
+    s.mosaic_tiles.clear()
+    if cap == 0u64 || s.frame_handle == 0u64 || s.freeze_w == 0u32 || s.freeze_h == 0u32 {
+        return
+    }
+    let vis = s.editor.visible()
+    let fw_i = s.freeze_w.to_i32()
+    let fh_i = s.freeze_h.to_i32()
+    for el in vis {
+        if el.shape is .Mosaic { points, block_size } {
+            let block = if block_size < 2i32 { 2i32 } else { block_size }
+            let cells = editor.document.mosaic_cells(points.view_of(), block)
+            if cells.is_empty() {
+                continue
+            }
+            let gx0 = cells[0u64].gx
+            let gy0 = cells[0u64].gy
+            let gx1 = gx0
+            let gy1 = gy0
+            for c in cells {
+                if c.gx < gx0 { gx0 = c.gx }
+                if c.gy < gy0 { gy0 = c.gy }
+                if c.gx > gx1 { gx1 = c.gx }
+                if c.gy > gy1 { gy1 = c.gy }
+            }
+            let rx0_raw = gx0 * block
+            let ry0_raw = gy0 * block
+            let rx1_raw = (gx1 + 1i32) * block
+            let ry1_raw = (gy1 + 1i32) * block
+            let rx0 = if rx0_raw < 0i32 { 0i32 } else if rx0_raw > fw_i { fw_i } else { rx0_raw }
+            let ry0 = if ry0_raw < 0i32 { 0i32 } else if ry0_raw > fh_i { fh_i } else { ry0_raw }
+            let rx1 = if rx1_raw < rx0 { rx0 } else if rx1_raw > fw_i { fw_i } else { rx1_raw }
+            let ry1 = if ry1_raw < ry0 { ry0 } else if ry1_raw > fh_i { fh_i } else { ry1_raw }
+            let rw = (rx1 - rx0).to_u32()
+            let rh = (ry1 - ry0).to_u32()
+            if rw == 0u32 || rh == 0u32 {
+                continue
+            }
+            let bytes = rw.to_u64() * rh.to_u64() * 4u64
+            let px: Vec<u8> = Vec.filled(bytes, 0u8)
+            let got = native_sys.capture.CaptureSys.read_bgra_region(
+                cap,
+                s.frame_handle,
+                rx0.to_u32(),
+                ry0.to_u32(),
+                rw,
+                rh,
+                mut px,
+            )
+            if got < bytes {
+                continue
+            }
+            // Shift points into crop-local coordinates, average cells, then shift tile rects back.
+            let local_pts: Vec<core.geom.Point> = Vec.with_capacity(points.len())
+            for p in points {
+                local_pts.push(core.geom.Point {
+                    x: p.x - rx0.to_f32(),
+                    y: p.y - ry0.to_f32(),
+                })
+            }
+            let local_tiles = editor.raster.compute_mosaic_tiles(
+                px.view_of(),
+                rw,
+                rh,
+                rw * 4u32,
+                local_pts.view_of(),
+                block,
+            )
+            for t in local_tiles {
+                s.mosaic_tiles.push(editor.raster.MosaicTile {
+                    rect: core.geom.Rect {
+                        x: t.rect.x + rx0.to_f32(),
+                        y: t.rect.y + ry0.to_f32(),
+                        w: t.rect.w,
+                        h: t.rect.h,
+                    },
+                    rgb: t.rgb,
+                })
+            }
+        }
+    }
+}
+
+priv fn mark_mosaic_dirty_if_needed(mut s: app.overlay.OverlayState) {
+    let vis = s.editor.visible()
+    let has_mosaic = for el in vis {
+        if el.shape is .Mosaic { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_mosaic || !s.mosaic_tiles.is_empty() {
+        s.mosaic_dirty = true
+    }
+}
+
+// --- Long-Capture Lifecycle ---
+
+priv fn stop_long_capture_resources(
+    mut s: app.overlay.OverlayState,
+    cap: u64,
+) needs { native_sys.capture.CaptureSys } {
+    let _ = cap
+    if s.long_live != 0u64 {
+        native_sys.capture.CaptureSys.live_close(s.long_live)
+        s.long_live = 0u64
+    }
+    s.long_active = false
+    s.long_maxed = false
+    s.long_stitcher = .None
+    s.long_prev_gray.clear()
+    s.long_status = ""
+}
+
+priv fn grab_long_frame_fallback(
+    cap: u64,
+    abs_x: i32,
+    abs_y: i32,
+    w: u32,
+    h: u32,
+    mut dst: Vec<u8>,
+) -> u64 needs { native_sys.capture.CaptureSys } {
+    if cap == 0u64 {
+        return 0u64
+    }
+    let info = native_sys.capture.FrameInfo {}
+    if native_sys.capture.CaptureSys.capture(cap, 0u64, mut info) == 0i32 || info.frame_handle == 0u64 {
+        return 0u64
+    }
+    let rx = abs_x - info.origin_x
+    let ry = abs_y - info.origin_y
+    let got: u64 = if rx >= 0i32
+        && ry >= 0i32
+        && rx + w.to_i32() <= info.width.to_i32()
+        && ry + h.to_i32() <= info.height.to_i32()
+    {
+        native_sys.capture.CaptureSys.read_bgra_region(
+            cap,
+            info.frame_handle,
+            rx.to_u32(),
+            ry.to_u32(),
+            w,
+            h,
+            mut dst,
+        )
+    } else {
+        0u64
+    }
+    native_sys.capture.CaptureSys.release_frame(info.frame_handle)
+    got
+}
+
+priv fn start_long_capture(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+    cap: u64,
+    settings: core.config.Settings,
+) needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+    native_sys.platform.PlatformSys,
+} {
+    if !(s.phase is .Active) || !s.has_sel || cap == 0u64 {
+        return
+    }
+    if s.panel is .Some(p) {
+        if p.busy { return }
+    }
+    editor.document.commit_text_draft(mut s.editor, mut s.text_edit)
+    let .Some(crop) = selection_physical_crop(s) else { return }
+
+    let abs_x = s.origin_x + crop.x
+    let abs_y = s.origin_y + crop.y
+    let w = crop.w.to_u32()
+    let h = crop.h.to_u32()
+    let .Some(stitcher) = editor.longcapture.Stitcher.new(w.to_u64(), h.to_u64(), LONG_MAX_HEIGHT) else {
+        return
+    }
+
+    // Require a monitor that fully contains the selection for the persistent live session;
+    // selections spanning monitors (or live_open failures) fall back to full-desktop capture.
+    let mons: [native_sys.capture.MonitorInfo; 16] = [native_sys.capture.MonitorInfo {}; 16]
+    let mcount = native_sys.capture.CaptureSys.enum_monitors(cap, mut mons)
+    let chosen_hmon: u64 = 0u64
+    let mon_x: i32 = s.origin_x
+    let mon_y: i32 = s.origin_y
+    let cx = abs_x + crop.w / 2i32
+    let cy = abs_y + crop.h / 2i32
+    for i in 0u64..mcount {
+        let m = mons[i]
+        if abs_x >= m.x
+            && abs_y >= m.y
+            && abs_x + crop.w <= m.x + m.w
+            && abs_y + crop.h <= m.y + m.h
+        {
+            chosen_hmon = m.hmonitor
+            mon_x = m.x
+            mon_y = m.y
+            break
+        }
+    }
+
+    let live: u64 = if chosen_hmon != 0u64 {
+        native_sys.capture.CaptureSys.live_open(cap, chosen_hmon)
+    } else {
+        0u64
+    }
+
+    let need = w.to_u64() * h.to_u64() * 4u64
+    let first_px: Vec<u8> = Vec.filled(need, 0u8)
+    let got: u64 = 0u64
+    if live != 0u64 {
+        let local_x = (abs_x - mon_x).to_u32()
+        let local_y = (abs_y - mon_y).to_u32()
+        got = native_sys.capture.CaptureSys.live_grab_region(cap, live, local_x, local_y, w, h, mut first_px)
+        if got < need {
+            native_sys.capture.CaptureSys.live_close(live)
+            live = 0u64
+        }
+    }
+    if live == 0u64 {
+        got = grab_long_frame_fallback(cap, abs_x, abs_y, w, h, mut first_px)
+    }
+    if got < need || !stitcher.fill_first(first_px.view_of()) {
+        if live != 0u64 {
+            native_sys.capture.CaptureSys.live_close(live)
+        }
+        s.panel = .Some(app.overlay.ResultPanel {
+            title: "长截图失败",
+            body: "首帧捕获失败",
+            busy: false,
+            scroll_y: 0.0,
+            is_ocr: false,
+        })
+        s.render_frame(ren, settings)
+        return
+    }
+
+    s.long_prev_gray = editor.longcapture.bgra_to_gray(first_px.view_of(), w.to_u64(), h.to_u64())
+    s.long_stitcher = .Some(stitcher)
+    s.long_live = live
+    s.long_mon_x = mon_x
+    s.long_mon_y = mon_y
+    s.long_abs_x = abs_x
+    s.long_abs_y = abs_y
+    s.long_w = w
+    s.long_h = h
+    s.long_active = true
+    s.long_maxed = false
+    s.long_status = "滚动页面以继续截图"
+    s.panel = .None
+    s.color_open = false
+    s.phase = .LongCapturing
+
+    // Punch a click-through SetWindowRgn hole over the selection while keeping the bar clickable.
+    let bar = long_bar_layout(s)
+    let raw_hole = core.geom.IRect { x: crop.x, y: crop.y, w: crop.w, h: crop.h }
+    let hole = hole_clear_of_bar(
+        raw_hole,
+        std.f32.floor(bar.bounds.y).to_i32(),
+        std.f32.ceil(bar.bounds.y + bar.bounds.h).to_i32(),
+    )
+    native_render.RenderSys.overlay_set_cutout(
+        s.win_handle,
+        hole.x,
+        hole.y,
+        hole.w,
+        hole.h,
+        std.f32.floor(bar.bounds.x).to_i32(),
+        std.f32.floor(bar.bounds.y).to_i32(),
+        std.f32.ceil(bar.bounds.w).to_i32(),
+        std.f32.ceil(bar.bounds.h).to_i32(),
+    )
+
+    // Hand keyboard/wheel focus to the scrollable window underneath the selection.
+    native_sys.platform.PlatformSys.focus_window_under(cx, cy, s.hwnd_val)
+
+    let _ = native_render.RenderSys.win_set_timer(s.win_handle, TIMER_LONG_CAPTURE, LONG_POLL_INTERVAL_MS)
+    s.render_frame(ren, settings)
+}
+
+priv fn poll_long_capture_step(
+    mut s: app.overlay.OverlayState,
+    cap: u64,
+) -> bool needs { native_sys.capture.CaptureSys } {
+    if !s.long_active || s.long_maxed || cap == 0u64 {
+        return false
+    }
+    let w = s.long_w
+    let h = s.long_h
+    let need = w.to_u64() * h.to_u64() * 4u64
+    let px: Vec<u8> = Vec.filled(need, 0u8)
+    let got = if s.long_live != 0u64 {
+        let local_x = if s.long_abs_x > s.long_mon_x { (s.long_abs_x - s.long_mon_x).to_u32() } else { 0u32 }
+        let local_y = if s.long_abs_y > s.long_mon_y { (s.long_abs_y - s.long_mon_y).to_u32() } else { 0u32 }
+        native_sys.capture.CaptureSys.live_grab_region(cap, s.long_live, local_x, local_y, w, h, mut px)
+    } else {
+        grab_long_frame_fallback(cap, s.long_abs_x, s.long_abs_y, w, h, mut px)
+    }
+    if got < need {
+        return false
+    }
+    let gray = editor.longcapture.bgra_to_gray(px.view_of(), w.to_u64(), h.to_u64())
+    let h64 = h.to_u64()
+    let strip = if h64 / 4u64 < 32u64 { h64 / 4u64 } else { 32u64 }
+    let align = editor.longcapture.align_vertical(
+        s.long_prev_gray.view_of(),
+        gray.view_of(),
+        w.to_u64(),
+        h64,
+        strip,
+        0.9,
+    )
+    if !align.accepted {
+        return false
+    }
+    let new_rows = h64.saturating_sub(align.offset_y)
+    if new_rows <= 2u64 {
+        return false
+    }
+
+    let taken = std.mem.replace(mut s.long_stitcher, .None)
+    let .Some(st) = taken else { return false }
+    let appended = st.append(px.view_of(), w.to_u64(), h64, align.offset_y)
+    if !appended {
+        s.long_stitcher = .Some(st)
+        s.long_maxed = true
+        s.long_status = "已达最大高度"
+        return true
+    }
+    let segs = st.segment_count()
+    let tot_h = st.total_height()
+    s.long_stitcher = .Some(st)
+    s.long_prev_gray = gray
+    s.long_status = "已捕获 $segs 段 · 共 $tot_h px"
+    true
+}
+
+priv fn finish_long_capture(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+    cap: u64,
+) -> app.overlay.OverlayAction needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+} {
+    let taken = std.mem.replace(mut s.long_stitcher, .None)
+    s.hide(ren, cap)
+    let .Some(st) = taken else {
+        return .Cancel
+    }
+    let img = st.into_pixels()
+    .Export {
+        bgra: img.pixels,
+        width: img.width.to_i32(),
+        height: img.height.to_i32(),
+        save_file: true,
+        copy_clip: true,
+        save_as: false,
+    }
+}
+
+priv fn cancel_long_capture(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+    cap: u64,
+    settings: core.config.Settings,
+) needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+} {
+    if s.win_handle != 0u64 {
+        native_render.RenderSys.win_kill_timer(s.win_handle, TIMER_LONG_CAPTURE)
+        native_render.RenderSys.overlay_set_cutout(s.win_handle, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32)
+    }
+    stop_long_capture_resources(mut s, cap)
+    s.phase = .Active
+    s.render_frame(ren, settings)
+}
+
+// --- Input Event Handlers ---
+
+priv fn update_cursor(
+    mut s: app.overlay.OverlayState,
+    pt: core.geom.Point,
+) needs { native_render.RenderSys } {
+    if s.win_handle == 0u64 {
+        return
+    }
+    let desired: u32 = if s.text_edit.is_some() {
+        native_render.CURSOR_IBEAM
+    } else if s.phase is .LongCapturing {
+        let lb = long_bar_layout(s)
+        if lb.finish_rect.contains(pt) || lb.cancel_rect.contains(pt) {
+            native_render.CURSOR_HAND
+        } else {
+            native_render.CURSOR_ARROW
+        }
+    } else if s.phase is .Selecting {
+        native_render.CURSOR_CROSS
+    } else if s.phase is .Active {
+        let on_ui = if popover_layout(s) is .Some(pop) { pop.bounds.contains(pt) } else { false }
+            || hit_toolbar_item(s, pt).is_some()
+            || (if panel_layout(s) is .Some(pl) {
+                pl.close_rect.contains(pt)
+                    || (pl.has_actions && (pl.copy_rect.contains(pt) || pl.translate_rect.contains(pt)))
+            } else { false })
+        if on_ui {
+            native_render.CURSOR_HAND
+        } else if s.editor.tool is .Text {
+            native_render.CURSOR_IBEAM
+        } else if s.editor.tool is .Select {
+            match core.geom.hit_test(s.selection, pt, 8.0 * s.dpi_scale) {
+                .TopLeft | .BottomRight => native_render.CURSOR_SIZE_NWSE
+                .TopRight | .BottomLeft => native_render.CURSOR_SIZE_NESW
+                .Top | .Bottom => native_render.CURSOR_SIZE_NS
+                .Left | .Right => native_render.CURSOR_SIZE_WE
+                .Inside => native_render.CURSOR_SIZE_ALL
+                .Outside => native_render.CURSOR_ARROW
+            }
+        } else {
+            native_render.CURSOR_CROSS
+        }
+    } else {
+        native_render.CURSOR_ARROW
+    }
+    if desired != s.last_cursor {
+        s.last_cursor = desired
+        native_render.RenderSys.overlay_set_cursor(s.win_handle, desired)
+    }
+}
+
+priv fn sync_ime_pos(s: app.overlay.OverlayState) needs { native_render.RenderSys } {
+    if s.win_handle == 0u64 {
+        return
+    }
+    if s.text_edit is .Some(td) {
+        native_render.RenderSys.overlay_set_ime_pos(
+            s.win_handle,
+            std.f32.round(td.pt.x).to_i32(),
+            std.f32.round(td.pt.y).to_i32(),
+        )
+    }
+}
+
+priv fn on_mouse_move(
+    mut s: app.overlay.OverlayState,
+    ev: native_render.UiEvent,
+    ren: u64,
+    cap: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+} {
+    s.mouse = core.geom.Point { x: ev.x, y: ev.y }
+    s.hovered_toolbar_id = hit_toolbar_item(s, s.mouse)
+
+    if s.down && s.phase is .Selecting {
+        let dx = std.f32.abs(s.mouse.x - s.down_pt.x)
+        let dy = std.f32.abs(s.mouse.y - s.down_pt.y)
+        if dx > MIN_RECT || dy > MIN_RECT {
+            s.selection = core.geom.Rect.normalized(s.down_pt.x, s.down_pt.y, s.mouse.x, s.mouse.y)
+            s.from_drag = true
+            s.has_sel = true
+        }
+    } else if s.down && s.phase is .Active {
+        if !(s.editor.tool is .Select | .Text) {
+            if !s.editor.is_dragging() {
+                let _ = s.editor.pointer_pressed(s.down_pt)
+            }
+            s.editor.pointer_moved(s.mouse)
+            if s.editor.tool is .Mosaic {
+                s.mosaic_dirty = true
+                refresh_mosaic_cache(mut s, cap)
+            }
+        } else if s.editor.is_dragging() && s.editor.selected_id.is_some() {
+            s.editor.pointer_moved(s.mouse)
+            mark_mosaic_dirty_if_needed(mut s)
+            refresh_mosaic_cache(mut s, cap)
+        } else {
+            let bounds = core.geom.Rect { x: 0.0, y: 0.0, w: s.freeze_w.to_f32(), h: s.freeze_h.to_f32() }
+            if s.hit is .Inside {
+                s.selection = core.geom.move_rect(
+                    s.sel_at_press,
+                    s.mouse.x - s.down_pt.x,
+                    s.mouse.y - s.down_pt.y,
+                    bounds,
+                )
+            } else if !(s.hit is .Outside) {
+                s.selection = core.geom.resize_rect(s.sel_at_press, s.hit, s.mouse, bounds, MIN_RECT)
+            }
+        }
+    } else if s.phase is .Selecting {
+        s.hover = hit_window(s.snap_windows.view_of(), s.mouse)
+    }
+
+    update_cursor(mut s, s.mouse)
+    s.render_frame(ren, settings)
+    .None
+}
+
+priv fn handle_popover_click(
+    mut s: app.overlay.OverlayState,
+    pt: core.geom.Point,
+    ren: u64,
+    settings: core.config.Settings,
+) -> bool needs { native_render.RenderSys } {
+    let .Some(pop) = popover_layout(s) else { return false }
+    if !pop.bounds.contains(pt) {
+        return false
+    }
+    let sc = s.dpi_scale
+    let sc64 = sc.to_f64()
+    let (sw_l, sh_l) = editor.toolbar.swatches_size(editor.theme.SWATCH_COUNT)
+    let swatch_box = core.geom.Rect {
+        x: pop.bounds.x,
+        y: pop.bounds.y,
+        w: (sw_l * sc64).to_f32(),
+        h: (sh_l * sc64).to_f32(),
+    }
+    if editor.toolbar.swatch_index_at(pt, swatch_box, editor.theme.SWATCH_COUNT) is .Some(idx) {
+        s.editor.stroke_argb = editor.theme.SWATCHES[idx]
+        s.color_open = false
+        s.render_frame(ren, settings)
+        return true
+    }
+
+    // Check row 2 (stroke width or mosaic block chips).
+    if pt.y >= pop.size_row_y && pt.y <= pop.size_row_y + pop.chip_h {
+        let pitch = pop.chip_w + pop.chip_gap
+        let rel = pt.x - pop.chip_x0
+        if rel >= 0.0 && pitch > 0.0 {
+            let idx_f = std.f32.floor(rel / pitch)
+            if rel - idx_f * pitch <= pop.chip_w {
+                let idx = idx_f.to_u64()
+                if idx < 5u64 {
+                    if s.editor.tool is .Mosaic {
+                        s.editor.mosaic_block = MOSAIC_PRESETS[idx]
+                    } else {
+                        s.editor.stroke_width = STROKE_PRESETS[idx]
+                    }
+                    s.render_frame(ren, settings)
+                    return true
+                }
+            }
+        }
+    }
+    // Click landed on popover background: absorb without dismissing selection.
+    true
+}
+
+priv fn handle_panel_click(
+    mut s: app.overlay.OverlayState,
+    pt: core.geom.Point,
+    ren: u64,
+    settings: core.config.Settings,
+) -> Option<app.overlay.OverlayAction> needs {
+    native_render.RenderSys,
+    native_sys.platform.PlatformSys,
+} {
+    let .Some(pl) = panel_layout(s) else { return .None }
+    if !pl.bounds.contains(pt) {
+        return .None
+    }
+    if pl.close_rect.contains(pt) {
+        s.panel = .None
+        s.pending_translate_after_ocr = false
+        s.queued_translate_text = .None
+        s.render_frame(ren, settings)
+        return .Some(.None)
+    }
+    if pl.has_actions && pl.copy_rect.contains(pt) {
+        if s.panel is .Some(p) {
+            let body_copy = p.body.clone()
+            let _ = native_sys.platform.PlatformSys.clipboard_set_text(body_copy)
+            s.panel = .Some(app.overlay.ResultPanel {
+                title: "已复制",
+                body: body_copy,
+                busy: false,
+                scroll_y: p.scroll_y,
+                is_ocr: p.is_ocr,
+            })
+            s.render_frame(ren, settings)
+        }
+        return .Some(.None)
+    }
+    if pl.has_actions && pl.translate_rect.contains(pt) {
+        if s.panel is .Some(p) {
+            let src_text = p.body.clone()
+            s.panel = .Some(app.overlay.ResultPanel {
+                title: "翻译",
+                body: "翻译中…",
+                busy: true,
+                scroll_y: 0.0,
+                is_ocr: false,
+            })
+            s.render_frame(ren, settings)
+            return .Some(.RequestTranslate { text: src_text })
+        }
+    }
+    .Some(.None)
+}
+
+priv fn handle_toolbar_click(
+    mut s: app.overlay.OverlayState,
+    id: str,
+    mods: u32,
+    ren: u64,
+    cap: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+    native_sys.platform.PlatformSys,
+} {
+    if editor.document.handle_common_toolbar(mut s.editor, mut s.text_edit, mut s.color_open, id) {
+        mark_mosaic_dirty_if_needed(mut s)
+        refresh_mosaic_cache(mut s, cap)
+        update_cursor(mut s, s.mouse)
+        s.render_frame(ren, settings)
+        return .None
+    }
+
+    if id == editor.toolbar.COMPLETE {
+        let (save_file, copy_clip) = complete_export_flags()
+        return confirm_export(mut s, ren, cap, save_file, copy_clip, false)
+    }
+    if id == editor.toolbar.SAVE {
+        let save_as = (mods & native_render.UI_MOD_SHIFT) != 0u32
+        return confirm_export(mut s, ren, cap, true, false, save_as)
+    }
+    if id == editor.toolbar.CANCEL {
+        s.hide(ren, cap)
+        return .Cancel
+    }
+    if id == editor.toolbar.PIN {
+        let .Some((bgra, crop)) = bake_annotated_crop(mut s, ren, cap) else { return .None }
+        let sx = s.origin_x + crop.x
+        let sy = s.origin_y + crop.y
+        s.hide(ren, cap)
+        return .Pin { bgra, width: crop.w, height: crop.h, screen_x: sx, screen_y: sy }
+    }
+    if id == editor.toolbar.LONG_CAPTURE {
+        start_long_capture(mut s, ren, cap, settings)
+        return .None
+    }
+    if id == editor.toolbar.OCR {
+        if s.panel is .Some(p) {
+            if p.busy { return .None }
+        }
+        let .Some((bgra, crop)) = bake_annotated_crop(mut s, ren, cap) else { return .None }
+        s.pending_translate_after_ocr = false
+        s.queued_translate_text = .None
+        s.panel = .Some(app.overlay.ResultPanel {
+            title: "文字识别",
+            body: "识别中…",
+            busy: true,
+            scroll_y: 0.0,
+            is_ocr: true,
+        })
+        s.render_frame(ren, settings)
+        return .RequestOcr { bgra, width: crop.w, height: crop.h }
+    }
+    if id == editor.toolbar.TRANSLATE {
+        if s.panel is .Some(p) {
+            if p.busy { return .None }
+        }
+        let .Some((bgra, crop)) = bake_annotated_crop(mut s, ren, cap) else { return .None }
+        s.pending_translate_after_ocr = true
+        s.queued_translate_text = .None
+        s.panel = .Some(app.overlay.ResultPanel {
+            title: "翻译",
+            body: "识别并翻译中…",
+            busy: true,
+            scroll_y: 0.0,
+            is_ocr: false,
+        })
+        s.render_frame(ren, settings)
+        return .RequestOcr { bgra, width: crop.w, height: crop.h }
+    }
+    .None
+}
+
+priv fn on_mouse_down(
+    mut s: app.overlay.OverlayState,
+    ev: native_render.UiEvent,
+    ren: u64,
+    cap: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+    native_sys.platform.PlatformSys,
+} {
+    let pt = core.geom.Point { x: ev.x, y: ev.y }
+    s.mouse = pt
+
+    // Right button down: drop text draft / popover immediately (consuming the matching release),
+    // otherwise wait for mouse-up so WM_RBUTTONUP never leaks to the app underneath.
+    if ev.button == 1u32 {
+        s.rmb_consumed = false
+        if s.phase is .LongCapturing {
+            return .None
+        }
+        if s.text_edit.is_some() {
+            s.text_edit = .None
+            s.rmb_consumed = true
+            s.render_frame(ren, settings)
+            return .None
+        }
+        if s.color_open {
+            s.color_open = false
+            s.rmb_consumed = true
+            s.render_frame(ren, settings)
+            return .None
+        }
+        return .None
+    }
+    if ev.button != 0u32 {
+        return .None
+    }
+
+    // Long-capture bar buttons or hand focus back to scrollable app underneath.
+    if s.phase is .LongCapturing {
+        let lb = long_bar_layout(s)
+        if lb.finish_rect.contains(pt) {
+            return finish_long_capture(mut s, ren, cap)
+        }
+        if lb.cancel_rect.contains(pt) {
+            cancel_long_capture(mut s, ren, cap, settings)
+            return .None
+        }
+        let cx = s.long_abs_x + (s.long_w / 2u32).to_i32()
+        let cy = s.long_abs_y + (s.long_h / 2u32).to_i32()
+        native_sys.platform.PlatformSys.focus_window_under(cx, cy, s.hwnd_val)
+        return .None
+    }
+
+    // Popover -> Toolbar -> Panel hit priority before canvas.
+    // Check toolbar BEFORE clearing `color_open` so clicking COLOR toggles the popover off cleanly!
+    if handle_popover_click(mut s, pt, ren, settings) {
+        return .None
+    }
+
+    if s.phase is .Active {
+        if hit_toolbar_item(s, pt) is .Some(id) {
+            return handle_toolbar_click(mut s, id, ev.mods, ren, cap, settings)
+        }
+    }
+
+    s.color_open = false
+
+    if handle_panel_click(mut s, pt, ren, settings) is .Some(act) {
+        return act
+    }
+
+    editor.document.commit_text_draft(mut s.editor, mut s.text_edit)
+    s.down = true
+    s.down_pt = pt
+    s.hit = .Outside
+
+    if s.phase is .Active && s.has_sel {
+        match s.editor.tool {
+            .Select => {
+                s.hit = core.geom.hit_test(s.selection, pt, 8.0 * s.dpi_scale)
+                s.sel_at_press = s.selection
+                let on_handle = !(s.hit is .Outside | .Inside)
+                if !on_handle {
+                    let _ = s.editor.pointer_pressed(pt)
+                    if s.editor.selected_id.is_some() {
+                        s.hit = .Outside
+                    }
+                }
+            }
+            _ => {
+                if !s.selection.contains(pt) {
+                    s.down = false
+                } else {
+                    match s.editor.pointer_pressed(pt) {
+                        .RequestText => {
+                            s.down = false
+                            s.text_edit = .Some(editor.document.TextDraft.new(pt))
+                            sync_ime_pos(s)
+                        }
+                        .Capture => {
+                            if s.editor.tool is .Mosaic {
+                                s.mosaic_dirty = true
+                                refresh_mosaic_cache(mut s, cap)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    update_cursor(mut s, pt)
+    s.render_frame(ren, settings)
+    .None
+}
+
+priv fn on_mouse_up(
+    mut s: app.overlay.OverlayState,
+    ev: native_render.UiEvent,
+    ren: u64,
+    cap: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+} {
+    if ev.button == 1u32 {
+        if s.rmb_consumed {
+            s.rmb_consumed = false
+            return .None
+        }
+        if s.text_edit.is_some() {
+            s.text_edit = .None
+            s.render_frame(ren, settings)
+            return .None
+        }
+        if s.phase is .LongCapturing {
+            cancel_long_capture(mut s, ren, cap, settings)
+            return .None
+        }
+        s.hide(ren, cap)
+        return .Cancel
+    }
+    if s.phase is .LongCapturing || ev.button != 0u32 {
+        return .None
+    }
+
+    s.mouse = core.geom.Point { x: ev.x, y: ev.y }
+    if !s.down {
+        return .None
+    }
+    s.down = false
+
+    if s.phase is .Active {
+        s.editor.pointer_released()
+        mark_mosaic_dirty_if_needed(mut s)
+        refresh_mosaic_cache(mut s, cap)
+        s.render_frame(ren, settings)
+        return .None
+    }
+
+    if s.phase is .Selecting {
+        let dx = std.f32.abs(s.mouse.x - s.down_pt.x)
+        let dy = std.f32.abs(s.mouse.y - s.down_pt.y)
+        let selected = if dx <= MIN_RECT && dy <= MIN_RECT {
+            if s.hover is .Some(h) {
+                s.selection = h
+                s.from_drag = false
+                s.has_sel = true
+                true
+            } else {
+                false
+            }
+        } else {
+            s.has_sel && s.selection.w > MIN_RECT && s.selection.h > MIN_RECT
+        }
+        if selected {
+            if s.copy_only {
+                let (save_file, copy_clip) = complete_export_flags()
+                return confirm_export(mut s, ren, cap, save_file, copy_clip, false)
+            }
+            s.phase = .Active
+        } else {
+            s.has_sel = false
+            s.selection = core.geom.Rect {}
+        }
+    }
+
+    update_cursor(mut s, s.mouse)
+    s.render_frame(ren, settings)
+    .None
+}
+
+priv fn on_wheel(
+    mut s: app.overlay.OverlayState,
+    ev: native_render.UiEvent,
+    ren: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs { native_render.RenderSys } {
+    let pt = core.geom.Point { x: ev.x, y: ev.y }
+    let .Some(pl) = panel_layout(s) else { return .None }
+    if !pl.bounds.contains(pt) {
+        return .None
+    }
+    let taken = std.mem.replace(mut s.panel, .None)
+    if taken is .Some(p) {
+        let line_h = 19.0 * s.dpi_scale
+        let chars_per_line = 20u64
+        let est_lines: u64 = 1u64
+        let line_chars: u64 = 0u64
+        for i in 0u64..p.body.len() {
+            let ch = p.body.byte(i)
+            if ch == '\n' {
+                est_lines += 1u64
+                line_chars = 0u64
+            } else if (ch & 0xC0u8) != 0x80u8 {
+                line_chars += 1u64
+                if line_chars >= chars_per_line {
+                    est_lines += 1u64
+                    line_chars = 0u64
+                }
+            }
+        }
+        let content_h = est_lines.to_f32() * line_h + 8.0 * s.dpi_scale
+        let max_scroll = std.f32.max(content_h - pl.body_rect.h, 0.0)
+        let delta = -(ev.data1.to_f32() / 120.0) * 36.0 * s.dpi_scale
+        let next_y = p.scroll_y + delta
+        let clamped = if next_y < 0.0 { 0.0 } else if next_y > max_scroll { max_scroll } else { next_y }
+        s.panel = .Some(app.overlay.ResultPanel {
+            title: p.title,
+            body: p.body,
+            busy: p.busy,
+            scroll_y: clamped,
+            is_ocr: p.is_ocr,
+        })
+        s.render_frame(ren, settings)
+    }
+    .None
+}
+
+priv fn on_key_down(
+    mut s: app.overlay.OverlayState,
+    ev: native_render.UiEvent,
+    ren: u64,
+    cap: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs {
+    native_render.RenderSys,
+    native_sys.capture.CaptureSys,
+} {
+    let vk = ev.data1
+    let ctrl = (ev.mods & native_render.UI_MOD_CTRL) != 0u32
+    let shift = (ev.mods & native_render.UI_MOD_SHIFT) != 0u32
+
+    if vk == VK_ESCAPE {
+        if s.text_edit.is_some() {
+            s.text_edit = .None
+            s.render_frame(ren, settings)
+            return .None
+        }
+        if s.color_open {
+            s.color_open = false
+            s.render_frame(ren, settings)
+            return .None
+        }
+        if s.phase is .LongCapturing {
+            cancel_long_capture(mut s, ren, cap, settings)
+            return .None
+        }
+        s.hide(ren, cap)
+        return .Cancel
+    }
+
+    if vk == VK_RETURN {
+        if s.text_edit.is_some() {
+            editor.document.commit_text_draft(mut s.editor, mut s.text_edit)
+            s.render_frame(ren, settings)
+            return .None
+        }
+        if s.phase is .LongCapturing {
+            return .None
+        }
+        let (save_file, copy_clip) = complete_export_flags()
+        return confirm_export(mut s, ren, cap, save_file, copy_clip, false)
+    }
+
+    if vk == VK_BACK {
+        let taken = std.mem.replace(mut s.text_edit, .None)
+        if taken is .Some(td) {
+            let changed = td.backspace()
+            s.text_edit = .Some(td)
+            if changed {
+                s.render_frame(ren, settings)
+            }
+            return .None
+        }
+        if s.phase is .Active && s.editor.delete_selected() {
+            mark_mosaic_dirty_if_needed(mut s)
+            refresh_mosaic_cache(mut s, cap)
+            s.render_frame(ren, settings)
+        }
+        return .None
+    }
+
+    if vk == VK_DELETE && s.text_edit.is_none() && s.phase is .Active {
+        if s.editor.delete_selected() {
+            mark_mosaic_dirty_if_needed(mut s)
+            refresh_mosaic_cache(mut s, cap)
+            s.render_frame(ren, settings)
+        }
+        return .None
+    }
+
+    if ctrl && vk == VK_Z {
+        if shift {
+            if s.text_edit.is_none() && s.editor.redo() {
+                mark_mosaic_dirty_if_needed(mut s)
+                refresh_mosaic_cache(mut s, cap)
+                s.render_frame(ren, settings)
+            }
+            return .None
+        }
+        if s.text_edit.is_some() {
+            s.text_edit = .None
+            s.render_frame(ren, settings)
+            return .None
+        }
+        if s.editor.undo() {
+            mark_mosaic_dirty_if_needed(mut s)
+            refresh_mosaic_cache(mut s, cap)
+            s.render_frame(ren, settings)
+        }
+        return .None
+    }
+
+    if ctrl && vk == VK_Y {
+        if s.text_edit.is_none() && s.editor.redo() {
+            mark_mosaic_dirty_if_needed(mut s)
+            refresh_mosaic_cache(mut s, cap)
+            s.render_frame(ren, settings)
+        }
+        return .None
+    }
+
+    if ctrl && vk == VK_C && s.text_edit.is_none() && !(s.phase is .LongCapturing) {
+        return confirm_export(mut s, ren, cap, false, true, false)
+    }
+
+    if ctrl && vk == VK_S && s.text_edit.is_none() && !(s.phase is .LongCapturing) {
+        return confirm_export(mut s, ren, cap, true, false, shift)
+    }
+
+    .None
+}
+
+priv fn on_char(
+    mut s: app.overlay.OverlayState,
+    ev: native_render.UiEvent,
+    ren: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs { native_render.RenderSys } {
+    if s.text_edit.is_none() || ev.data1 < 0x20i64 {
+        return .None
+    }
+    let ch_str = encode_utf8_scalar(ev.data1.to_u32())
+    if ch_str.is_empty() {
+        return .None
+    }
+    let taken = std.mem.replace(mut s.text_edit, .None)
+    if taken is .Some(td) {
+        td.replace(.None, ch_str)
+        s.text_edit = .Some(td)
+        sync_ime_pos(s)
+        s.render_frame(ren, settings)
+    }
+    .None
+}
+
+priv fn on_ime_preedit(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs { native_render.RenderSys } {
+    if s.text_edit.is_none() {
+        return .None
+    }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = native_render.RenderSys.ime_preedit(ren, mut buf)
+    let pre = if n > 0u64 { std.text.from_utf8_slice(buf[0u64..n]) ?? "" } else { "" }
+    let taken = std.mem.replace(mut s.text_edit, .None)
+    if taken is .Some(td) {
+        td.replace_and_mark(.None, pre)
+        s.text_edit = .Some(td)
+        sync_ime_pos(s)
+        s.render_frame(ren, settings)
+    }
+    .None
+}
+
+priv fn on_ime_commit(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+    settings: core.config.Settings,
+) -> app.overlay.OverlayAction needs { native_render.RenderSys } {
+    if s.text_edit.is_none() {
+        return .None
+    }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = native_render.RenderSys.ime_commit(ren, mut buf)
+    let txt = if n > 0u64 { std.text.from_utf8_slice(buf[0u64..n]) ?? "" } else { "" }
+    let taken = std.mem.replace(mut s.text_edit, .None)
+    if taken is .Some(td) {
+        td.replace(.None, txt)
+        s.text_edit = .Some(td)
+        sync_ime_pos(s)
+        s.render_frame(ren, settings)
+    }
+    .None
+}
+
+// --- Direct2D 1.1 Overlay Frame Submission ---
+
+priv fn draw_handles(mut dl: native_render.DrawList, sel: core.geom.Rect, scale: f32) {
+    let half = 3.5 * scale
+    let side = half * 2.0
+    let mx = sel.x + sel.w * 0.5
+    let my = sel.y + sel.h * 0.5
+    let rx = sel.x + sel.w
+    let by = sel.y + sel.h
+    let pts: [core.geom.Point; 8] = [
+        core.geom.Point { x: sel.x, y: sel.y },
+        core.geom.Point { x: rx, y: sel.y },
+        core.geom.Point { x: sel.x, y: by },
+        core.geom.Point { x: rx, y: by },
+        core.geom.Point { x: mx, y: sel.y },
+        core.geom.Point { x: mx, y: by },
+        core.geom.Point { x: sel.x, y: my },
+        core.geom.Point { x: rx, y: my },
+    ]
+    for i in 0u64..8u64 {
+        let p = pts[i]
+        dl.fill_rect(p.x - half, p.y - half, side, side, 0.0, 0xFFFFFFFFu32)
+        dl.stroke_rect(p.x - half, p.y - half, side, side, 0.0, 1.0, 0xCC191A1Du32)
+    }
+}
+
+priv fn draw_coord_pill(
+    mut dl: native_render.DrawList,
+    shown: Option<core.geom.Rect>,
+    mouse: core.geom.Point,
+    phase: app.overlay.Phase,
+    scale: f32,
+) {
+    let (label, x, y) = if shown is .Some(r) {
+        let rx = std.f32.round(r.x).to_i32()
+        let ry = std.f32.round(r.y).to_i32()
+        let rw = std.f32.round(r.w).to_i32()
+        let rh = std.f32.round(r.h).to_i32()
+        let top_y = r.y - 26.0 * scale
+        let py = if top_y >= 4.0 * scale { top_y } else { r.y + 4.0 * scale }
+        ("X:$rx Y:$ry  ${rw}x${rh}", std.f32.max(r.x + 4.0 * scale, 4.0), py)
+    } else if phase is .Selecting {
+        let mx = std.f32.round(mouse.x).to_i32()
+        let my = std.f32.round(mouse.y).to_i32()
+        ("X:$mx Y:$my", mouse.x + 12.0 * scale, mouse.y + 12.0 * scale)
+    } else {
+        return
+    }
+    let pill_w = (label.len().to_f32() * 7.5 + 14.0) * scale
+    let pill_h = 22.0 * scale
+    dl.fill_rect(x, y, pill_w, pill_h, 4.0 * scale, 0xCC191A1Du32)
+    dl.text(
+        x + 6.0 * scale,
+        y,
+        pill_w - 12.0 * scale,
+        pill_h,
+        label,
+        12.0 * scale,
+        0xFFFFFFFFu32,
+        native_render.TEXT_VALIGN_CENTER | native_render.TEXT_MONO,
+    )
+}
+
+priv fn draw_toolbar(mut dl: native_render.DrawList, s: app.overlay.OverlayState) {
+    let .Some(bar) = toolbar_geom(s) else { return }
+    let items = visible_toolbar_items(s)
+    let sc = s.dpi_scale
+    let radius = editor.theme.TOOLBAR_RADIUS * sc
+
+    dl.shadow_rect(bar.x, bar.y, bar.w, bar.h, radius, 14.0 * sc, 4.0 * sc, editor.theme.CHROME_SHADOW_ARGB)
+    dl.fill_rect(bar.x, bar.y, bar.w, bar.h, radius, editor.theme.SURFACE_ARGB)
+    dl.stroke_rect(bar.x, bar.y, bar.w, bar.h, radius, 1.0, editor.theme.BORDER_ARGB)
+
+    let active_tool_id = s.editor.tool.id()
+    let can_undo = s.editor.history.can_undo()
+    let can_redo = s.editor.history.can_redo()
+    let btn_r_rad = editor.theme.TOOLBAR_BTN_RADIUS * sc
+    let icon_sz = editor.toolbar.ICON * sc
+    let sw_sz = editor.toolbar.SWATCH_ICON * sc
+
+    for i in 0u64..items.len() {
+        let id = items[i]
+        let r = editor.toolbar.item_rect(bar, i, items.len())
+        let is_color = id == editor.toolbar.COLOR
+        let is_active = if is_color { s.color_open } else { active_tool_id == id }
+        let is_dim = (id == editor.toolbar.UNDO && !can_undo) || (id == editor.toolbar.REDO && !can_redo)
+        let is_hovered = !is_dim && (if s.hovered_toolbar_id is .Some(hid) { hid == id } else { false })
+
+        if is_active {
+            dl.fill_rect(r.x, r.y, r.w, r.h, btn_r_rad, editor.theme.ACTIVE_BG_ARGB)
+        } else if is_hovered {
+            dl.fill_rect(r.x, r.y, r.w, r.h, btn_r_rad, editor.theme.ELEVATED_SURFACE_ARGB)
+        }
+
+        let fg = if is_dim {
+            editor.theme.DISABLED_FG_ARGB
+        } else if is_active {
+            editor.theme.ACCENT_ARGB
+        } else if id == editor.toolbar.COMPLETE {
+            editor.theme.SUCCESS_ARGB
+        } else if id == editor.toolbar.CANCEL {
+            editor.theme.DANGER_ARGB
+        } else {
+            editor.theme.PRIMARY_FG_ARGB
+        }
+
+        if is_color {
+            let sx = r.x + (r.w - sw_sz) * 0.5
+            let sy = r.y + (r.h - sw_sz) * 0.5
+            dl.fill_ellipse(sx, sy, sw_sz, sw_sz, 0xFF000000u32 | (s.editor.stroke_argb & 0x00FFFFFFu32))
+            dl.stroke_ellipse(sx, sy, sw_sz, sw_sz, 1.2 * sc, editor.theme.BORDER_ARGB)
+        } else if editor.toolbar.icon_id(id) is .Some(ic) {
+            let ix = r.x + (r.w - icon_sz) * 0.5
+            let iy = r.y + (r.h - icon_sz) * 0.5
+            dl.icon(ix, iy, icon_sz, icon_sz, ic.index(), fg)
+        }
+
+        // Hover tooltip bubble above/below hovered button (skipped while popover is open).
+        if is_hovered && !s.color_open {
+            let lbl = editor.toolbar.label(id)
+            if !lbl.is_empty() {
+                let mon = active_monitor_rect(s)
+                let tw = (std.text.char_count(lbl).to_f32() * 13.0 + 14.0) * sc
+                let th = 24.0 * sc
+                let raw_tx = r.x + (r.w - tw) * 0.5
+                let max_tx = std.f32.max(mon.x + mon.w - tw - 4.0 * sc, mon.x + 4.0 * sc)
+                let tx = if raw_tx < mon.x + 4.0 * sc {
+                    mon.x + 4.0 * sc
+                } else if raw_tx > max_tx {
+                    max_tx
+                } else {
+                    raw_tx
+                }
+                let ty_above = bar.y - 6.0 * sc - th
+                let ty = if ty_above >= mon.y + 4.0 * sc { ty_above } else { bar.y + bar.h + 6.0 * sc }
+                dl.fill_rect(tx, ty, tw, th, 6.0 * sc, editor.theme.SURFACE_ARGB)
+                dl.stroke_rect(tx, ty, tw, th, 6.0 * sc, 1.0, editor.theme.BORDER_ARGB)
+                dl.text(
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    lbl,
+                    12.0 * sc,
+                    editor.theme.PRIMARY_FG_ARGB,
+                    native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER,
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_popover(mut dl: native_render.DrawList, s: app.overlay.OverlayState) {
+    let .Some(pop) = popover_layout(s) else { return }
+    let sc = s.dpi_scale
+    let radius = editor.theme.TOOLBAR_RADIUS * sc
+
+    dl.shadow_rect(
+        pop.bounds.x,
+        pop.bounds.y,
+        pop.bounds.w,
+        pop.bounds.h,
+        radius,
+        12.0 * sc,
+        4.0 * sc,
+        editor.theme.CHROME_SHADOW_ARGB,
+    )
+    dl.fill_rect(pop.bounds.x, pop.bounds.y, pop.bounds.w, pop.bounds.h, radius, editor.theme.SURFACE_ARGB)
+    dl.stroke_rect(pop.bounds.x, pop.bounds.y, pop.bounds.w, pop.bounds.h, radius, 1.0, editor.theme.BORDER_ARGB)
+
+    // Row 1: 8 color swatches
+    let pad = editor.toolbar.PAD.to_f32() * sc
+    let sw = editor.toolbar.SWATCH.to_f32() * sc
+    let gap = editor.toolbar.SWATCH_GAP.to_f32() * sc
+    for i in 0u64..editor.theme.SWATCH_COUNT {
+        let argb = editor.theme.SWATCHES[i]
+        let sx = pop.bounds.x + pad + i.to_f32() * (sw + gap)
+        let sy = pop.swatch_row_y
+        dl.fill_ellipse(sx, sy, sw, sw, argb)
+        let ring = if s.editor.stroke_argb == argb {
+            editor.theme.ACCENT_ARGB
+        } else {
+            editor.theme.BORDER_ARGB
+        }
+        let ring_w = if s.editor.stroke_argb == argb { 2.2 * sc } else { 1.0 }
+        dl.stroke_ellipse(sx, sy, sw, sw, ring_w, ring)
+    }
+
+    // Row 2: stroke width or mosaic block chips
+    for i in 0u64..5u64 {
+        let cx = pop.chip_x0 + i.to_f32() * (pop.chip_w + pop.chip_gap)
+        let cy = pop.size_row_y
+        let (lbl, active) = if s.editor.tool is .Mosaic {
+            let v = MOSAIC_PRESETS[i]
+            ("${v}px", s.editor.mosaic_block == v)
+        } else {
+            let v = STROKE_PRESETS[i]
+            let vi = v.to_i32()
+            ("${vi}px", std.f32.abs(s.editor.stroke_width - v) < 0.5)
+        }
+        let bg = if active { editor.theme.ACTIVE_BG_ARGB } else { editor.theme.ELEVATED_SURFACE_ARGB }
+        let fg = if active { editor.theme.ACCENT_ARGB } else { editor.theme.PRIMARY_FG_ARGB }
+        dl.fill_rect(cx, cy, pop.chip_w, pop.chip_h, 5.0 * sc, bg)
+        dl.text(
+            cx,
+            cy,
+            pop.chip_w,
+            pop.chip_h,
+            lbl,
+            11.0 * sc,
+            fg,
+            native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER,
+        )
+    }
+}
+
+priv fn draw_panel(mut dl: native_render.DrawList, s: app.overlay.OverlayState) {
+    let .Some(panel) = s.panel else { return }
+    let .Some(pl) = panel_layout(s) else { return }
+    let sc = s.dpi_scale
+    let radius = editor.theme.TOOLBAR_RADIUS * sc
+    let pad = 10.0 * sc
+
+    dl.shadow_rect(
+        pl.bounds.x,
+        pl.bounds.y,
+        pl.bounds.w,
+        pl.bounds.h,
+        radius,
+        14.0 * sc,
+        4.0 * sc,
+        editor.theme.CHROME_SHADOW_ARGB,
+    )
+    dl.fill_rect(pl.bounds.x, pl.bounds.y, pl.bounds.w, pl.bounds.h, radius, editor.theme.SURFACE_ARGB)
+    dl.stroke_rect(pl.bounds.x, pl.bounds.y, pl.bounds.w, pl.bounds.h, radius, 1.0, editor.theme.BORDER_ARGB)
+
+    // Header title + close button
+    dl.text(
+        pl.bounds.x + pad,
+        pl.bounds.y + pad,
+        pl.bounds.w - pad * 2.0 - 26.0 * sc,
+        22.0 * sc,
+        panel.title,
+        12.0 * sc,
+        editor.theme.SECONDARY_FG_ARGB,
+        native_render.TEXT_VALIGN_CENTER | native_render.TEXT_BOLD,
+    )
+    let cr = pl.close_rect
+    let ic_pad = 4.0 * sc
+    dl.icon(
+        cr.x + ic_pad,
+        cr.y + ic_pad,
+        cr.w - ic_pad * 2.0,
+        cr.h - ic_pad * 2.0,
+        native_render.ICON_CLOSE,
+        editor.theme.SECONDARY_FG_ARGB,
+    )
+
+    // Clipped scrollable body
+    dl.clip_push(pl.body_rect.x, pl.body_rect.y, pl.body_rect.w, pl.body_rect.h, 0.0)
+    dl.text(
+        pl.body_rect.x,
+        pl.body_rect.y - panel.scroll_y,
+        pl.body_rect.w,
+        4096.0 * sc,
+        panel.body,
+        13.0 * sc,
+        editor.theme.PRIMARY_FG_ARGB,
+        native_render.TEXT_WRAP,
+    )
+    dl.clip_pop()
+
+    if pl.has_actions {
+        // Translate action chip
+        dl.fill_rect(
+            pl.translate_rect.x,
+            pl.translate_rect.y,
+            pl.translate_rect.w,
+            pl.translate_rect.h,
+            6.0 * sc,
+            editor.theme.ELEVATED_SURFACE_ARGB,
+        )
+        dl.text(
+            pl.translate_rect.x,
+            pl.translate_rect.y,
+            pl.translate_rect.w,
+            pl.translate_rect.h,
+            "翻译",
+            12.0 * sc,
+            editor.theme.PRIMARY_FG_ARGB,
+            native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER,
+        )
+        // Copy action chip
+        dl.fill_rect(
+            pl.copy_rect.x,
+            pl.copy_rect.y,
+            pl.copy_rect.w,
+            pl.copy_rect.h,
+            6.0 * sc,
+            editor.theme.ACTIVE_BG_ARGB,
+        )
+        dl.text(
+            pl.copy_rect.x,
+            pl.copy_rect.y,
+            pl.copy_rect.w,
+            pl.copy_rect.h,
+            "复制",
+            12.0 * sc,
+            editor.theme.ACCENT_ARGB,
+            native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER,
+        )
+    }
+}
+
+priv fn draw_long_bar(mut dl: native_render.DrawList, s: app.overlay.OverlayState) {
+    let lb = long_bar_layout(s)
+    let sc = s.dpi_scale
+    let radius = editor.theme.TOOLBAR_RADIUS * sc
+    let pad = 12.0 * sc
+
+    dl.shadow_rect(
+        lb.bounds.x,
+        lb.bounds.y,
+        lb.bounds.w,
+        lb.bounds.h,
+        radius,
+        14.0 * sc,
+        4.0 * sc,
+        editor.theme.CHROME_SHADOW_ARGB,
+    )
+    dl.fill_rect(lb.bounds.x, lb.bounds.y, lb.bounds.w, lb.bounds.h, radius, editor.theme.SURFACE_ARGB)
+    dl.stroke_rect(lb.bounds.x, lb.bounds.y, lb.bounds.w, lb.bounds.h, radius, 1.0, editor.theme.BORDER_ARGB)
+
+    dl.text(
+        lb.bounds.x + pad,
+        lb.bounds.y,
+        lb.finish_rect.x - lb.bounds.x - pad - 8.0 * sc,
+        lb.bounds.h,
+        s.long_status,
+        12.0 * sc,
+        editor.theme.PRIMARY_FG_ARGB,
+        native_render.TEXT_VALIGN_CENTER | native_render.TEXT_ELLIPSIS,
+    )
+    dl.fill_rect(
+        lb.finish_rect.x,
+        lb.finish_rect.y,
+        lb.finish_rect.w,
+        lb.finish_rect.h,
+        6.0 * sc,
+        editor.theme.ACCENT_ARGB,
+    )
+    dl.text(
+        lb.finish_rect.x,
+        lb.finish_rect.y,
+        lb.finish_rect.w,
+        lb.finish_rect.h,
+        "完成",
+        12.0 * sc,
+        0xFFFFFFFFu32,
+        native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER,
+    )
+    dl.fill_rect(
+        lb.cancel_rect.x,
+        lb.cancel_rect.y,
+        lb.cancel_rect.w,
+        lb.cancel_rect.h,
+        6.0 * sc,
+        editor.theme.ACTIVE_BG_ARGB,
+    )
+    dl.text(
+        lb.cancel_rect.x,
+        lb.cancel_rect.y,
+        lb.cancel_rect.w,
+        lb.cancel_rect.h,
+        "取消",
+        12.0 * sc,
+        editor.theme.PRIMARY_FG_ARGB,
+        native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER,
+    )
+}
+
+pub fn OverlayState.render_frame(
+    mut s: app.overlay.OverlayState,
+    ren: u64,
+    settings: core.config.Settings,
+) needs { native_render.RenderSys } {
+    let _ = settings
+    if ren == 0u64 || s.win_handle == 0u64 || !s.visible {
+        return
+    }
+    refresh_mask_cache(mut s)
+
+    let sc = s.dpi_scale
+    let shown = current_rect(s)
+    let dl = std.mem.replace(mut s.dl, native_render.DrawList {})
+    dl.clear()
+
+    // 1. 4-rect dim backdrop around current selection / hovered window.
+    match shown {
+        .Some(r) => dl.dim_except(r.x, r.y, r.w, r.h, 0x33000000u32)
+        .None => dl.dim_except(0.0, 0.0, 0.0, 0.0, 0x33000000u32)
+    }
+
+    // 2. Selection marching ants & 8 resize handles.
+    if shown is .Some(r) {
+        dl.marching_ants(r.x, r.y, r.w, r.h, s.elapsed_s, sc, 0xFFFFFFFFu32)
+        if s.phase is .Active && s.has_sel {
+            draw_handles(mut dl, r, sc)
+        }
+    }
+
+    // 3. Annotations clipped strictly to selection (mosaic tiles, coverage runs, committed & draft text).
+    if s.phase is .Active && s.has_sel {
+        dl.clip_push(s.selection.x, s.selection.y, s.selection.w, s.selection.h, 0.0)
+        for tile in s.mosaic_tiles {
+            dl.fill_rect(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h, 0.0, 0xFF000000u32 | tile.rgb)
+        }
+        for cm in s.mask_cache_runs {
+            if !cm.runs.is_empty() {
+                dl.coverage_runs(0.0, 0.0, 1.0, cm.stroke, cm.runs.view_of())
+            }
+        }
+        for el in s.editor.elements {
+            if el.shape is .Text { text, font_size } {
+                dl.text(
+                    el.bounds.x,
+                    el.bounds.y,
+                    0.0,
+                    0.0,
+                    text,
+                    font_size,
+                    el.stroke,
+                    0u32,
+                )
+            }
+        }
+        if s.text_edit is .Some(td) {
+            let display = "${td.buf}|"
+            dl.text(
+                td.pt.x,
+                td.pt.y,
+                0.0,
+                0.0,
+                display,
+                editor.document.TEXT_FONT_SIZE,
+                s.editor.stroke_argb,
+                0u32,
+            )
+            if td.marked.is_some() {
+                let est_w = std.f32.max(std.text.char_count(td.buf).to_f32() * 14.0, 16.0)
+                dl.line(
+                    td.pt.x,
+                    td.pt.y + editor.document.TEXT_FONT_SIZE + 3.0,
+                    td.pt.x + est_w,
+                    td.pt.y + editor.document.TEXT_FONT_SIZE + 3.0,
+                    1.5,
+                    editor.theme.ACCENT_ARGB,
+                )
+            }
+        }
+        dl.clip_pop()
+    }
+
+    // 4. Coordinate readout & GPU 15x15 magnifier (in Selecting phase).
+    if !(s.phase is .LongCapturing) {
+        draw_coord_pill(mut dl, shown, s.mouse, s.phase, sc)
+    }
+    if s.phase is .Selecting {
+        let mon = active_monitor_rect(s)
+        let mag_sz = MAG_SIZE_LOGICAL * sc
+        let mag_zoom = MAG_ZOOM_LOGICAL * sc
+        let pill_extra = 30.0 * sc
+        let offset = 14.0 * sc
+        let mx = s.mouse.x + offset
+        let my = s.mouse.y + offset
+        if mx + mag_sz > mon.x + mon.w {
+            mx = s.mouse.x - offset - mag_sz
+        }
+        if my + mag_sz + pill_extra > mon.y + mon.h {
+            my = s.mouse.y - offset - mag_sz - pill_extra
+        }
+        if mx < mon.x { mx = mon.x }
+        if my < mon.y { my = mon.y }
+        dl.magnifier(mx, my, mag_sz, mag_sz, s.mouse.x, s.mouse.y, mag_zoom, true)
+    }
+
+    // 5. Floating toolbar, popovers, OCR/Translate panel, or Long-Capture bar.
+    if s.phase is .Active {
+        draw_toolbar(mut dl, s)
+        draw_popover(mut dl, s)
+        draw_panel(mut dl, s)
+    } else if s.phase is .LongCapturing {
+        draw_long_bar(mut dl, s)
+    }
+
+    let wait_and_signal = s.first_frame
+    s.first_frame = false
+    let _ = dl.present(ren, s.win_handle, wait_and_signal)
+    s.dl = dl
+}
+
+// --- Unit Tests ---
+
+test "overlay starts hidden" {
+    let s = app.overlay.OverlayState.new()
+    assert s.phase is .Idle && !s.visible && s.hidden && !s.is_open()
+    assert s.hwnd() == 0u64
+}
+
+test "stale overlay rehide only triggers when hidden hwnd becomes visible" {
+    assert !should_rehide_stale_overlay(true, false, true)
+    assert !should_rehide_stale_overlay(false, false, true)
+    assert !should_rehide_stale_overlay(false, true, false)
+    assert should_rehide_stale_overlay(false, true, true)
+}
+
+test "hole gives up band under long capture bar" {
+    let hole = core.geom.IRect { x: 0, y: 0, w: 1920, h: 1080 }
+    // Bar below selection: untouched
+    let h1 = hole_clear_of_bar(hole, 1088, 1132)
+    assert h1.y == 0 && h1.h == 1080
+    // Bar clamped at top edge inside hole
+    let h2 = hole_clear_of_bar(hole, 0, 44)
+    assert h2.y == 44 && h2.y + h2.h == 1080
+    // Bar clamped at bottom edge inside hole
+    let h3 = hole_clear_of_bar(hole, 1036, 1080)
+    assert h3.y == 0 && h3.y + h3.h == 1036
+    // Short selection never inverts
+    let tiny = core.geom.IRect { x: 0, y: 100, w: 200, h: 20 }
+    let cut = hole_clear_of_bar(tiny, 90, 134)
+    assert cut.h >= 0
+}
+
+test "complete defaults to clipboard and utf8 scalar encoding works" {
+    let (save_file, copy_clip) = complete_export_flags()
+    assert !save_file && copy_clip
+    assert encode_utf8_scalar(0x41u32) == "A"
+    assert encode_utf8_scalar(0x4E2Du32) == "中"
+    assert encode_utf8_scalar(0x1F600u32).len() == 4u64
+}
+
+test "overlay selection drag resize annotate ime and ocr translate flow" {
+    provide { native_render.RenderSys, native_sys.capture.CaptureSys, native_sys.platform.PlatformSys } {
+        let cap = native_sys.capture.CaptureSys.init()
+        assert cap != 0u64
+        let ren = native_render.RenderSys.init(native_sys.capture.CaptureSys.d3d11_device(cap))
+        assert ren != 0u64
+        let settings = core.config.Settings.defaults()
+
+        let frame = native_sys.capture.FrameInfo {}
+        assert native_sys.capture.CaptureSys.capture(cap, 0u64, mut frame) == 1i32
+
+        let ov = app.overlay.OverlayState.new()
+        let snaps: Vec<core.geom.IRect> = [
+            core.geom.IRect { x: frame.origin_x + 50, y: frame.origin_y + 50, w: 300, h: 200 },
+        ]
+        assert ov.begin_shot(cap, ren, false, settings, snaps, frame)
+        assert ov.is_open()
+        assert ov.phase is .Selecting
+        assert ov.hwnd() != 0u64
+
+        // Move over snap window, click to select -> transitions to Active
+        let ev_mv = native_render.UiEvent {
+            win_kind: native_render.WIN_OVERLAY,
+            kind: native_render.UI_EV_MOUSE_MOVE,
+            win_handle: ov.win_handle,
+            x: 120.0,
+            y: 120.0,
+        }
+        let _ = ov.handle_render_event(ev_mv, ren, cap, settings)
+        let ev_dn = native_render.UiEvent {
+            win_kind: native_render.WIN_OVERLAY,
+            kind: native_render.UI_EV_MOUSE_DOWN,
+            win_handle: ov.win_handle,
+            x: 120.0,
+            y: 120.0,
+            button: 0u32,
+        }
+        let _ = ov.handle_render_event(ev_dn, ren, cap, settings)
+        let ev_up = native_render.UiEvent {
+            win_kind: native_render.WIN_OVERLAY,
+            kind: native_render.UI_EV_MOUSE_UP,
+            win_handle: ov.win_handle,
+            x: 120.0,
+            y: 120.0,
+            button: 0u32,
+        }
+        let _ = ov.handle_render_event(ev_up, ren, cap, settings)
+        assert ov.phase is .Active
+        assert ov.selection == core.geom.Rect { x: 50.0, y: 50.0, w: 300.0, h: 200.0 }
+
+        // Draw a Rect annotation, undo & redo via keyboard
+        ov.editor.tool = .Rect
+        let _ = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_MOUSE_DOWN,
+                win_handle: ov.win_handle,
+                x: 80.0,
+                y: 80.0,
+                button: 0u32,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        let _ = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_MOUSE_MOVE,
+                win_handle: ov.win_handle,
+                x: 200.0,
+                y: 160.0,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        let _ = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_MOUSE_UP,
+                win_handle: ov.win_handle,
+                x: 200.0,
+                y: 160.0,
+                button: 0u32,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        assert ov.editor.elements.len() == 1u64
+
+        // Type CJK text via Text tool + WM_CHAR + Enter commit
+        ov.editor.tool = .Text
+        let _ = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_MOUSE_DOWN,
+                win_handle: ov.win_handle,
+                x: 100.0,
+                y: 100.0,
+                button: 0u32,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        assert ov.text_edit.is_some()
+        let _ = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_CHAR,
+                win_handle: ov.win_handle,
+                data1: 0x4E2Di64,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        let _ = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_KEY_DOWN,
+                win_handle: ov.win_handle,
+                data1: VK_RETURN,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        assert ov.text_edit.is_none()
+        assert ov.editor.elements.len() == 2u64
+
+        // Double-click inside selection while drawing tool is active must NOT confirm/dismiss
+        ov.editor.tool = .Rect
+        let dbl_draw = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_MOUSE_DBLCLK,
+                win_handle: ov.win_handle,
+                x: 150.0,
+                y: 120.0,
+                button: 0u32,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        assert dbl_draw is .None
+        assert ov.is_open()
+        ov.editor.tool = .Select
+
+        // Toolbar TRANSLATE must always run fresh OCR even when an OCR panel is already open
+        ov.set_ocr_result("Stale Region A", "", ren, settings)
+        let tr_bar_act = handle_toolbar_click(mut ov, editor.toolbar.TRANSLATE, 0u32, ren, cap, settings)
+        assert tr_bar_act is .RequestOcr { .. }
+        assert ov.pending_translate_after_ocr
+
+        // OCR & Translate chaining test + panel translate button direct translate
+        ov.set_ocr_result("Hello", "", ren, settings)
+        let act_tr = ov.tick_timer(TIMER_ANTS.to_u64(), ren, cap, settings)
+        assert act_tr is .RequestTranslate { .. }
+        ov.set_translate_result("你好", "", ren, settings)
+
+        // Double-click inside overlapping OCR/Translate panel must NOT dismiss overlay
+        if panel_layout(ov) is .Some(pl) {
+            let dbl_panel = ov.handle_render_event(
+                native_render.UiEvent {
+                    win_kind: native_render.WIN_OVERLAY,
+                    kind: native_render.UI_EV_MOUSE_DBLCLK,
+                    win_handle: ov.win_handle,
+                    x: pl.bounds.x + 10.0,
+                    y: pl.bounds.y + 10.0,
+                    button: 0u32,
+                },
+                ren,
+                cap,
+                settings,
+            )
+            assert dbl_panel is .None
+            assert ov.is_open()
+        }
+
+        // Confirm via Enter -> returns baked Export and hides overlay
+        let act_exp = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_KEY_DOWN,
+                win_handle: ov.win_handle,
+                data1: VK_RETURN,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        assert !ov.is_open()
+        assert ov.hidden
+        match act_exp {
+            .Export { bgra, width, height, save_file, copy_clip, save_as } => {
+                assert width == 300i32 && height == 200i32
+                assert !save_file && copy_clip && !save_as
+                assert bgra.len() == 300u64 * 200u64 * 4u64
+            }
+            _ => assert false
+        }
+
+        // Verify copy_only instant confirm on fresh selection
+        let frame2 = native_sys.capture.FrameInfo {}
+        assert native_sys.capture.CaptureSys.capture(cap, 0u64, mut frame2) == 1i32
+        assert ov.begin_shot(cap, ren, true, settings, snaps, frame2)
+        let _ = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_MOUSE_DOWN,
+                win_handle: ov.win_handle,
+                x: 40.0,
+                y: 40.0,
+                button: 0u32,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        let _ = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_MOUSE_MOVE,
+                win_handle: ov.win_handle,
+                x: 120.0,
+                y: 100.0,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        let copy_act = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_MOUSE_UP,
+                win_handle: ov.win_handle,
+                x: 120.0,
+                y: 100.0,
+                button: 0u32,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        assert !ov.is_open()
+        assert copy_act is .Export { copy_clip: true, save_file: false, .. }
+
+        // Verify popover toggle, stroke/color pick, Pin action, and LongCapture lifecycle
+        let frame3 = native_sys.capture.FrameInfo {}
+        assert native_sys.capture.CaptureSys.capture(cap, 0u64, mut frame3) == 1i32
+        assert ov.begin_shot(cap, ren, false, settings, snaps, frame3)
+        // Select snap window
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_MOUSE_MOVE, win_handle: ov.win_handle, x: 120.0, y: 120.0 },
+            ren, cap, settings,
+        )
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: ov.win_handle, x: 120.0, y: 120.0, button: 0u32 },
+            ren, cap, settings,
+        )
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_MOUSE_UP, win_handle: ov.win_handle, x: 120.0, y: 120.0, button: 0u32 },
+            ren, cap, settings,
+        )
+        assert ov.phase is .Active
+
+        // Toggle COLOR popover open and closed via toolbar click
+        let .Some(bar) = toolbar_geom(ov) else {
+            assert false
+            return
+        }
+        let vis_items = visible_toolbar_items(ov)
+        let color_r = editor.toolbar.item_rect(bar, 6u64, vis_items.len())
+        let c_ev = native_render.UiEvent {
+            win_kind: native_render.WIN_OVERLAY,
+            kind: native_render.UI_EV_MOUSE_DOWN,
+            win_handle: ov.win_handle,
+            x: color_r.x + color_r.w * 0.5,
+            y: color_r.y + color_r.h * 0.5,
+            button: 0u32,
+        }
+        let _ = ov.handle_render_event(c_ev, ren, cap, settings)
+        assert ov.color_open
+        let _ = ov.handle_render_event(c_ev, ren, cap, settings)
+        assert !ov.color_open
+
+        // Start long capture, tick live poll AND fallback poll, then cancel back to Active
+        start_long_capture(mut ov, ren, cap, settings)
+        assert ov.phase is .LongCapturing
+        let _ = ov.tick_timer(TIMER_LONG_CAPTURE.to_u64(), ren, cap, settings)
+        // Exercise fallback poll path (`long_live == 0`) cleanly
+        if ov.long_live != 0u64 {
+            native_sys.capture.CaptureSys.live_close(ov.long_live)
+            ov.long_live = 0u64
+        }
+        let _ = ov.tick_timer(TIMER_LONG_CAPTURE.to_u64(), ren, cap, settings)
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_KEY_DOWN, win_handle: ov.win_handle, data1: VK_ESCAPE },
+            ren, cap, settings,
+        )
+        assert ov.phase is .Active
+
+        // Click Pin button -> returns Pin action with exact screen coordinates and hides overlay
+        let pin_r = editor.toolbar.item_rect(bar, 13u64, vis_items.len())
+        let pin_act = ov.handle_render_event(
+            native_render.UiEvent {
+                win_kind: native_render.WIN_OVERLAY,
+                kind: native_render.UI_EV_MOUSE_DOWN,
+                win_handle: ov.win_handle,
+                x: pin_r.x + pin_r.w * 0.5,
+                y: pin_r.y + pin_r.h * 0.5,
+                button: 0u32,
+            },
+            ren,
+            cap,
+            settings,
+        )
+        assert !ov.is_open()
+        match pin_act {
+            .Pin { bgra, width, height, screen_x, screen_y } => {
+                assert width == 300i32 && height == 200i32
+                assert screen_x == frame3.origin_x + 50i32
+                assert screen_y == frame3.origin_y + 50i32
+                assert bgra.len() == 300u64 * 200u64 * 4u64
+            }
+            _ => assert false
+        }
+
+        // Verify finish_long_capture sets BOTH save_file = true AND copy_clip = true,
+        // and verify aborted thin drag resets has_sel = false.
+        let frame4 = native_sys.capture.FrameInfo {}
+        assert native_sys.capture.CaptureSys.capture(cap, 0u64, mut frame4) == 1i32
+        assert ov.begin_shot(cap, ren, false, settings, snaps, frame4)
+        // Thin drag (dx = 40 > MIN_RECT, dy = 2 <= MIN_RECT) fails and clears has_sel
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: ov.win_handle, x: 10.0, y: 10.0, button: 0u32 },
+            ren, cap, settings,
+        )
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_MOUSE_MOVE, win_handle: ov.win_handle, x: 50.0, y: 12.0 },
+            ren, cap, settings,
+        )
+        assert ov.has_sel
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_MOUSE_UP, win_handle: ov.win_handle, x: 50.0, y: 12.0, button: 0u32 },
+            ren, cap, settings,
+        )
+        assert ov.phase is .Selecting
+        assert !ov.has_sel
+
+        // Select snap window -> start long capture -> finish -> verify save_file && copy_clip
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_MOUSE_MOVE, win_handle: ov.win_handle, x: 120.0, y: 120.0 },
+            ren, cap, settings,
+        )
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: ov.win_handle, x: 120.0, y: 120.0, button: 0u32 },
+            ren, cap, settings,
+        )
+        let _ = ov.handle_render_event(
+            native_render.UiEvent { win_kind: native_render.WIN_OVERLAY, kind: native_render.UI_EV_MOUSE_UP, win_handle: ov.win_handle, x: 120.0, y: 120.0, button: 0u32 },
+            ren, cap, settings,
+        )
+        start_long_capture(mut ov, ren, cap, settings)
+        assert ov.phase is .LongCapturing
+        let long_exp = finish_long_capture(mut ov, ren, cap)
+        assert !ov.is_open()
+        match long_exp {
+            .Export { bgra, width, height, save_file, copy_clip, save_as } => {
+                assert width == 300i32 && height == 200i32
+                assert save_file && copy_clip && !save_as
+                assert bgra.len() == 300u64 * 200u64 * 4u64
+            }
+            _ => assert false
+        }
+
+        // Verify begin_shot failure (overlay_show_freeze returns 0 on >16384px swapchain)
+        // does NOT retain caller's frame_handle (avoiding double-free).
+        let bad_frame = native_sys.capture.FrameInfo {
+            frame_handle: 0xDEADu64,
+            sdr_texture: 0u64,
+            origin_x: 0i32,
+            origin_y: 0i32,
+            width: 100000u32,
+            height: 100000u32,
+        }
+        assert !ov.begin_shot(cap, ren, false, settings, snaps, bad_frame)
+        assert ov.frame_handle == 0u64
+        assert !ov.is_open()
+
+        native_render.RenderSys.shutdown(ren)
+        native_sys.capture.CaptureSys.shutdown(cap)
+    }
+}
+
+test "panel AboveBar clamps to active stacked monitor top" {
+    let ov = app.overlay.OverlayState.new()
+    ov.phase = .Active
+    ov.has_sel = true
+    ov.dpi_scale = 1.0
+    ov.freeze_w = 1920u32
+    ov.freeze_h = 2160u32
+    // Stacked lower monitor at y = 1080..2160
+    ov.monitor_rects.push(core.geom.Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 })
+    ov.monitor_rects.push(core.geom.Rect { x: 0.0, y: 1080.0, w: 1920.0, h: 1080.0 })
+    // Selection near bottom of lower monitor so toolbar is above/below near bottom edge
+    // and panel places AboveBar with a very tall body that must clamp to mon.y + PANEL_MARGIN (1084.0).
+    ov.selection = core.geom.Rect { x: 200.0, y: 1120.0, w: 400.0, h: 980.0 }
+    ov.panel = .Some(app.overlay.ResultPanel {
+        title: "文字识别",
+        body: "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14",
+        busy: false,
+        scroll_y: 0.0,
+        is_ocr: true,
+    })
+    let .Some(pl) = panel_layout(ov) else {
+        assert false
+        return
+    }
+    assert pl.bounds.y >= 1080.0 + PANEL_MARGIN - 0.01
+}

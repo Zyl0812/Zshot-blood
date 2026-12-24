@@ -1,0 +1,28 @@
+Package {
+    name: "native_sys"
+    ffi: .Some { value: Ffi {
+        symbols: ["zshot_plat_*", "zshot_cap_*", "zshot_cb_*"]
+        common: Link { include_dirs: ["include"] }
+        windows: Link {
+            c_sources: ["src/platform_win32.cpp", "src/capture_dx.cpp"]
+            include_dirs: ["include", "src"]
+            c_flags: ["-std=c++20", "-Os", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: [
+                "kernel32",
+                "user32",
+                "gdi32",
+                "ole32",
+                "oleaut32",
+                "uuid",
+                "shell32",
+                "advapi32",
+                "dwmapi",
+                "psapi",
+                "d3d11",
+                "dxgi",
+                "dxguid",
+                "runtimeobject",
+            ]
+        }
+    } }
+}

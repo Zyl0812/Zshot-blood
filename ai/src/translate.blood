@@ -1,0 +1,405 @@
+namespace ai.translate
+
+pub const VAULT_RESOURCE: str = "Zshot.Translation"
+pub const VAULT_ACCOUNT: str = "apiKey"
+
+pub const DEFAULT_SYSTEM_PROMPT: str = "You are a translator. Output only the translation. Keep paragraph structure. Do not explain. Do not translate URLs, file paths, or code. Keep numbers and units."
+
+pub const MIN_TIMEOUT_SECS: u32 = 5
+pub const MAX_TIMEOUT_SECS: u32 = 300
+
+/// Normalizes a user-pasted Base URL: bare host, `/v1` root, or full `/chat/completions` path.
+pub fn endpoint(base_url: str) -> str {
+    let base = base_url.trim()
+    let end = base.len()
+    while end > 0u64 && base.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let clean = base[0u64..end].clone()
+    if clean.ends_with("/chat/completions") {
+        return clean
+    }
+    if clean.ends_with("/v1") {
+        return "$clean/chat/completions"
+    }
+    "$clean/v1/chat/completions"
+}
+
+pub fn system_prompt(custom: str, target_language: str) -> str {
+    let trimmed = custom.trim()
+    let base = if trimmed.is_empty() {
+        ai.translate.DEFAULT_SYSTEM_PROMPT
+    } else {
+        trimmed
+    }
+    "$base\nTarget language: $target_language"
+}
+
+pub fn build_request_body(cfg: core.config.TranslationConfig, text: str) -> str {
+    let sys = ai.translate.system_prompt(cfg.prompt, cfg.target_language)
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("model", cfg.model.trim())
+        o.field_array("messages") { mut arr =>
+            arr.object { mut m =>
+                m.field_str("role", "system")
+                m.field_str("content", sys)
+            }
+            arr.object { mut m =>
+                m.field_str("role", "user")
+                m.field_str("content", text)
+            }
+        }
+        o.field_f64("temperature", 0.2f64)
+    }
+    w.finish()
+}
+
+pub fn status_hint(status: u32) -> str {
+    match status {
+        400u32 => "请求被拒绝，检查模型名 (400)"
+        401u32 | 403u32 => "API Key 无效或无权限 ($status)"
+        404u32 => "地址或模型不存在，检查 Base URL 和模型名 (404)"
+        429u32 => "请求过多或额度用尽 (429)"
+        s if s >= 500u32 && s <= 599u32 => "服务端出错 ($s)"
+        s => "请求失败 (HTTP $s)"
+    }
+}
+
+pub fn network_error_hint(win32_error: u32) -> str {
+    match win32_error {
+        12002u32 => "连接超时（WinHTTP 12002）"
+        12005u32 => "请求地址无效（WinHTTP 12005）"
+        12007u32 => "无法解析域名（WinHTTP 12007）"
+        12029u32 | 12030u32 => "无法连接到服务器（WinHTTP $win32_error）"
+        12152u32 => "服务器响应无效（WinHTTP 12152）"
+        12044u32 | 12045u32 | 12157u32 | 12175u32 => "TLS/证书错误（WinHTTP $win32_error）"
+        code => "网络错误（WinHTTP $code）"
+    }
+}
+
+priv fn extract_single_json_content(json: str) -> Option<str> {
+    try {
+        let root = std.json.Cursor.new(json)
+        if root.opt_field("choices")? is .Some(choices) {
+            if choices.kind()? == .Array {
+                let first_opt: Option<std.json.Cursor> = try { .Some(choices.index(0u64)?) } catch { std.json.Bad { .. } => .None }
+                if first_opt is .Some(first) {
+                    if first.opt_field("message")? is .Some(msg) {
+                        if msg.opt_str("content")? is .Some(s) {
+                            return .Some(s)
+                        }
+                    }
+                    if first.opt_field("delta")? is .Some(delta) {
+                        if delta.opt_str("content")? is .Some(s) {
+                            return .Some(s)
+                        }
+                    }
+                }
+            }
+        }
+        if root.opt_str("output_text")? is .Some(out_txt) {
+            return .Some(out_txt)
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Fault-tolerant parser for standard OpenAI `choices[0].message.content`,
+/// SSE streaming `data: {"choices":[{"delta":{"content":...}}]}`, and Responses API `output_text`.
+pub fn message_content(response: str) -> Option<str> {
+    let trimmed = response.trim()
+    if trimmed.is_empty() || trimmed.starts_with("<") {
+        return .None
+    }
+
+    // Handle SSE streaming bodies containing `data:` lines.
+    if trimmed.starts_with("data:") || trimmed.contains("\ndata:") {
+        let acc: str = ""
+        let lines = response.lines()
+        for i in 0u64..lines.len() {
+            let line = lines[i].trim()
+            if !line.starts_with("data:") {
+                continue
+            }
+            let payload = line[5u64..line.len()].trim()
+            if payload.is_empty() || payload == "[DONE]" {
+                continue
+            }
+            if extract_single_json_content(payload) is .Some(piece) {
+                acc.push(piece)
+            }
+        }
+        let final_s = acc.trim()
+        if final_s.is_empty() {
+            return .None
+        }
+        return .Some(final_s)
+    }
+
+    // Standard single-JSON response.
+    if extract_single_json_content(trimmed) is .Some(raw) {
+        let s = raw.trim()
+        if !s.is_empty() {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let pos: u64 = 0
+    let n = s.len()
+    while pos < n {
+        if count == max_chars {
+            let cut = s[0u64..pos].clone()
+            cut.push("…")
+            return cut
+        }
+        let dec = std.text.decode_char(s, pos)
+        let step = dec.len
+        if step == 0u64 { break }
+        pos += step
+        count += 1u64
+    }
+    s.clone()
+}
+
+priv fn extract_raw_api_error(trimmed: str) -> Option<str> {
+    try {
+        let root = std.json.Cursor.new(trimmed)
+        if root.opt_field("error")? is .Some(err_c) {
+            let k = err_c.kind()?
+            if k == .Object {
+                if err_c.opt_str("message")? is .Some(m) {
+                    return .Some(m)
+                }
+            } else if k == .Str {
+                return .Some(err_c.as_str()?)
+            }
+        }
+        if root.opt_str("message")? is .Some(m) {
+            return .Some(m)
+        }
+        if root.opt_str("detail")? is .Some(d) {
+            return .Some(d)
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Extracts `error.message`, top-level `error` string, `message`, or `detail`, capped at 160 chars + `…`.
+pub fn api_error_message(json: str) -> Option<str> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() || trimmed.starts_with("<") {
+        return .None
+    }
+    if extract_raw_api_error(trimmed) is .Some(raw) {
+        let msg = raw.trim()
+        if msg.is_empty() { return .None }
+        return .Some(truncate_chars(msg, 160u64))
+    }
+    .None
+}
+
+pub fn load_api_key() -> str needs { native_ai.net.NetSys } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n = native_ai.net.NetSys.vault_get(ai.translate.VAULT_RESOURCE, ai.translate.VAULT_ACCOUNT, mut buf)
+    if n <= 0i64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+}
+
+pub fn save_api_key(key: str) -> bool needs { native_ai.net.NetSys } {
+    let trimmed = key.trim()
+    native_ai.net.NetSys.vault_set(ai.translate.VAULT_RESOURCE, ai.translate.VAULT_ACCOUNT, trimmed) == 1i32
+}
+
+/// Blocking OpenAI-compatible translation request. Call off the UI thread.
+pub fn translate_with(
+    cfg: core.config.TranslationConfig,
+    api_key: str,
+    text: str,
+) -> str needs { native_ai.net.NetSys } fails { core.error.ZshotError } {
+    if cfg.base_url.trim().is_empty() {
+        fail core.error.ZshotError.new("翻译未配置：在 设置 → 文字识别 → 翻译 里填写 Base URL")
+    }
+    if cfg.model.trim().is_empty() {
+        fail core.error.ZshotError.new("翻译未配置：模型名为空")
+    }
+
+    let url = ai.translate.endpoint(cfg.base_url)
+    let body = ai.translate.build_request_body(cfg, text)
+
+    let headers: str = "Content-Type: application/json\r\n"
+    let clean_key = api_key.trim()
+    if !clean_key.is_empty() {
+        headers.push("Authorization: Bearer $clean_key\r\n")
+    }
+
+    let secs = cfg.timeout_seconds
+    if secs < ai.translate.MIN_TIMEOUT_SECS { secs = ai.translate.MIN_TIMEOUT_SECS }
+    if secs > ai.translate.MAX_TIMEOUT_SECS { secs = ai.translate.MAX_TIMEOUT_SECS }
+    let timeout_ms = secs * 1000u32
+
+    // 256 KB response buffer for translation payloads.
+    let resp_buf: Vec<u8> = Vec.with_capacity(262144u64)
+    for _ in 0u64..262144u64 {
+        resp_buf.push(0u8)
+    }
+    let res = native_ai.net.HttpResult {}
+    let ok = native_ai.net.NetSys.http_request(
+        native_ai.net.HTTP_POST,
+        url,
+        headers,
+        body,
+        timeout_ms,
+        mut resp_buf,
+        mut res,
+    )
+    if ok == 0i32 {
+        fail core.error.ZshotError.new(ai.translate.network_error_hint(res.win32_error))
+    }
+
+    if res.status_code < 200u32 || res.status_code >= 300u32 {
+        let resp_err = std.text.from_utf8_slice(resp_buf[0u64..res.body_len]) ?? ""
+        let hint = ai.translate.status_hint(res.status_code)
+        if ai.translate.api_error_message(resp_err) is .Some(detail) {
+            fail core.error.ZshotError.new("$hint：$detail")
+        }
+        fail core.error.ZshotError.new(hint)
+    }
+    if res.truncated != 0u32 {
+        fail core.error.ZshotError.new("翻译响应体积过大被截断（超过 256 KB）")
+    }
+
+    let resp_str = try {
+        std.text.from_utf8_slice(resp_buf[0u64..res.body_len])?
+    } catch {
+        std.Malformed { .. } => fail core.error.ZshotError.new("翻译接口返回了无效的 UTF-8")
+    }
+
+    if ai.translate.message_content(resp_str) is .Some(translated) {
+        return translated
+    }
+    if ai.translate.api_error_message(resp_str) is .Some(err_msg) {
+        fail core.error.ZshotError.new("翻译接口返回错误：$err_msg")
+    }
+    fail core.error.ZshotError.new("翻译接口返回了空结果，或不是 OpenAI 兼容格式")
+}
+
+/// Convenience helper using the key stored in Windows PasswordVault.
+pub fn translate(cfg: core.config.TranslationConfig, text: str) -> str needs {
+    native_ai.net.NetSys,
+} fails { core.error.ZshotError } {
+    let key = ai.translate.load_api_key()
+    ai.translate.translate_with(cfg, key, text)?
+}
+
+/// Settings-page "Test Connection" helper (sends `"Hello"` using unsaved form values).
+pub fn test_connection(cfg: core.config.TranslationConfig, api_key: str) -> str needs {
+    native_ai.net.NetSys,
+} fails { core.error.ZshotError } {
+    ai.translate.translate_with(cfg, api_key, "Hello")?
+}
+
+test "translate endpoint accepts all three URL shapes" {
+    let full = "https://api.openai.com/v1/chat/completions"
+    assert ai.translate.endpoint("https://api.openai.com") == full
+    assert ai.translate.endpoint("https://api.openai.com/") == full
+    assert ai.translate.endpoint("https://api.openai.com/v1") == full
+    assert ai.translate.endpoint("https://api.openai.com/v1/") == full
+    assert ai.translate.endpoint("  https://api.openai.com/v1/chat/completions  ") == full
+}
+
+test "translate system prompt and request body escaping" {
+    let def_p = ai.translate.system_prompt("", "zh-CN")
+    assert def_p.starts_with("You are a translator.")
+    assert def_p.ends_with("\nTarget language: zh-CN")
+    assert ai.translate.system_prompt("  只译不解释  ", "en") == "只译不解释\nTarget language: en"
+
+    let cfg = core.config.TranslationConfig {
+        base_url: "https://api.openai.com",
+        model: "gpt-4o-mini",
+        target_language: "zh-CN",
+        prompt: "",
+        timeout_seconds: 30u32,
+    }
+    let body = ai.translate.build_request_body(cfg, "Line1\n\"Quoted\"")
+    assert body.contains("\"model\":\"gpt-4o-mini\"")
+    assert body.contains("\\\"Quoted\\\"")
+}
+
+test "translate_with validates empty base_url and model" {
+    provide { native_ai.net.NetSys } {
+        let empty_url = core.config.TranslationConfig { base_url: "   ", model: "gpt-4o-mini" }
+        let e1 = try {
+            let _ = ai.translate.translate_with(empty_url, "", "hi")?
+            ""
+        } catch {
+            core.error.ZshotError { msg } => msg
+        }
+        assert e1.contains("Base URL")
+
+        let empty_model = core.config.TranslationConfig { base_url: "https://api.openai.com", model: " " }
+        let e2 = try {
+            let _ = ai.translate.test_connection(empty_model, "")?
+            ""
+        } catch {
+            core.error.ZshotError { msg } => msg
+        }
+        assert e2.contains("模型")
+    }
+}
+
+test "translate parses standard, delta, output_text, and SSE streaming" {
+    let std_json = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"  你好世界  \"}}]}"
+    assert ai.translate.message_content(std_json) == .Some("你好世界")
+
+    let delta_json = "{\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}"
+    assert ai.translate.message_content(delta_json) == .Some("partial")
+
+    let resp_api = "{\"output_text\":\"responses api\"}"
+    assert ai.translate.message_content(resp_api) == .Some("responses api")
+
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"，世界！\"}}]}\n\ndata: [DONE]\n"
+    assert ai.translate.message_content(sse) == .Some("你好，世界！")
+}
+
+test "translate api error extraction and 160-char cap" {
+    assert ai.translate.api_error_message("{\"error\":{\"message\":\"Incorrect API key\"}}") == .Some("Incorrect API key")
+    assert ai.translate.api_error_message("{\"error\":\"model not found\"}") == .Some("model not found")
+    assert ai.translate.api_error_message("{\"detail\":\"nope\"}") == .Some("nope")
+    assert ai.translate.api_error_message("<html>").is_none()
+
+    let long_val: str = ""
+    for _ in 0u64..250u64 { long_val.push("x") }
+    let long_json = "{\"message\":\"$long_val\"}"
+    let extracted = ai.translate.api_error_message(long_json) ?? ""
+    assert extracted.ends_with("…")
+    let char_count: u64 = 0
+    for _ in extracted.chars() { char_count += 1u64 }
+    assert char_count == 161u64
+}
+
+test "translate malformed bodies and status/network hints" {
+    assert ai.translate.message_content("").is_none()
+    assert ai.translate.message_content("<html><body>502</body></html>").is_none()
+    assert ai.translate.message_content("{").is_none()
+    assert ai.translate.message_content("{\"choices\":[]}").is_none()
+    assert ai.translate.message_content("{\"choices\":[{\"message\":{\"content\":\"   \"}}]}").is_none()
+    assert ai.translate.message_content("{\"error\":{\"message\":\"bad key\"}}").is_none()
+
+    assert ai.translate.status_hint(400u32).contains("400")
+    assert ai.translate.status_hint(401u32).contains("API Key")
+    assert ai.translate.status_hint(404u32).contains("404")
+    assert ai.translate.status_hint(429u32).contains("429")
+    assert ai.translate.status_hint(503u32).contains("503")
+    assert ai.translate.network_error_hint(12002u32).contains("超时")
+    assert ai.translate.network_error_hint(12007u32).contains("域名")
+    assert ai.translate.network_error_hint(12175u32).contains("TLS")
+}

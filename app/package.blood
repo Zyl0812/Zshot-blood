@@ -1,0 +1,20 @@
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "editor" }
+        Dep { name: "ai", allow_ffi: true }
+        Dep { name: "native_sys", allow_ffi: true }
+        Dep { name: "native_render", allow_ffi: true }
+        Dep { name: "native_ai", allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["zshot_app_*"]
+        windows: Link {
+            c_sources: ["src/subsystem_gui.cpp"]
+            c_flags: ["-std=c++20", "-Os", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["kernel32", "user32"]
+        }
+    } }
+}

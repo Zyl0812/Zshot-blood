@@ -1,0 +1,1233 @@
+namespace native_render
+
+pub const WM_READY_SENTINEL: u32 = 0x8020
+
+pub const WIN_OVERLAY: u32 = 1
+pub const WIN_PIN: u32 = 2
+pub const WIN_PIN_TOOLBAR: u32 = 3
+pub const WIN_SETTINGS: u32 = 4
+
+pub const UI_MOD_ALT: u32 = 1
+pub const UI_MOD_CTRL: u32 = 2
+pub const UI_MOD_SHIFT: u32 = 4
+pub const UI_MOD_WIN: u32 = 8
+
+pub const UI_EV_NONE: u32 = 0
+pub const UI_EV_MOUSE_MOVE: u32 = 1
+pub const UI_EV_MOUSE_DOWN: u32 = 2
+pub const UI_EV_MOUSE_UP: u32 = 3
+pub const UI_EV_MOUSE_DBLCLK: u32 = 4
+pub const UI_EV_WHEEL: u32 = 5
+pub const UI_EV_KEY_DOWN: u32 = 6
+pub const UI_EV_KEY_UP: u32 = 7
+pub const UI_EV_CHAR: u32 = 8
+pub const UI_EV_IME_PREEDIT: u32 = 9
+pub const UI_EV_IME_COMMIT: u32 = 10
+pub const UI_EV_RESIZE: u32 = 11
+pub const UI_EV_CLOSE: u32 = 12
+pub const UI_EV_READY_SENTINEL: u32 = 13
+pub const UI_EV_PIN_MENU_CMD: u32 = 14
+pub const UI_EV_FOCUS: u32 = 15
+pub const UI_EV_TIMER: u32 = 16
+
+pub const CMD_FILL_RECT: u32 = 1
+pub const CMD_STROKE_RECT: u32 = 2
+pub const CMD_LINE: u32 = 3
+pub const CMD_DIM_EXCEPT: u32 = 4
+pub const CMD_ICON: u32 = 5
+pub const CMD_TEXT: u32 = 6
+pub const CMD_MAGNIFIER: u32 = 7
+pub const CMD_COVERAGE_RUNS: u32 = 8
+pub const CMD_IMAGE_BGRA: u32 = 9
+pub const CMD_CLIP_PUSH: u32 = 10
+pub const CMD_CLIP_POP: u32 = 11
+pub const CMD_FILL_ELLIPSE: u32 = 12
+pub const CMD_STROKE_ELLIPSE: u32 = 13
+pub const CMD_MARCHING_ANTS: u32 = 14
+pub const CMD_SHADOW_RECT: u32 = 15
+pub const CMD_ARROW: u32 = 16
+
+pub const TEXT_ALIGN_LEFT: u32 = 0
+pub const TEXT_ALIGN_CENTER: u32 = 1
+pub const TEXT_ALIGN_RIGHT: u32 = 2
+pub const TEXT_VALIGN_CENTER: u32 = 4
+pub const TEXT_BOLD: u32 = 8
+pub const TEXT_ELLIPSIS: u32 = 16
+pub const TEXT_WRAP: u32 = 32
+pub const TEXT_MONO: u32 = 64
+
+pub const CURSOR_ARROW: u32 = 0
+pub const CURSOR_CROSS: u32 = 1
+pub const CURSOR_HAND: u32 = 2
+pub const CURSOR_IBEAM: u32 = 3
+pub const CURSOR_SIZE_ALL: u32 = 4
+pub const CURSOR_SIZE_NS: u32 = 5
+pub const CURSOR_SIZE_WE: u32 = 6
+pub const CURSOR_SIZE_NWSE: u32 = 7
+pub const CURSOR_SIZE_NESW: u32 = 8
+
+// 27 Vector Icon IDs matching editor.icons.IconId (0..26)
+pub const ICON_ARROW: u32 = 0
+pub const ICON_CANCEL: u32 = 1
+pub const ICON_CLEAR: u32 = 2
+pub const ICON_COMPLETE: u32 = 3
+pub const ICON_LONG_CAPTURE: u32 = 4
+pub const ICON_MOSAIC: u32 = 5
+pub const ICON_OCR: u32 = 6
+pub const ICON_PEN: u32 = 7
+pub const ICON_PIN: u32 = 8
+pub const ICON_RECT: u32 = 9
+pub const ICON_REDO: u32 = 10
+pub const ICON_SAVE: u32 = 11
+pub const ICON_SELECT: u32 = 12
+pub const ICON_TEXT: u32 = 13
+pub const ICON_TRANSLATE: u32 = 14
+pub const ICON_UNDO: u32 = 15
+pub const ICON_CHECK: u32 = 16
+pub const ICON_CHEVRON: u32 = 17
+pub const ICON_CLOSE: u32 = 18
+pub const ICON_COPY: u32 = 19
+pub const ICON_FOLDER: u32 = 20
+pub const ICON_GENERAL: u32 = 21
+pub const ICON_HOTKEY: u32 = 22
+pub const ICON_INFO: u32 = 23
+pub const ICON_MONITOR: u32 = 24
+pub const ICON_SETTINGS_OCR: u32 = 25
+pub const ICON_SCREENSHOT: u32 = 26
+pub const ICON_COUNT: u32 = 27
+
+pub const OV_INV_TOPMOST: u32 = 1
+pub const OV_INV_TOOLWINDOW: u32 = 2
+pub const OV_INV_NOREDIR: u32 = 4
+pub const OV_INV_EXCLUDE_CAP: u32 = 8
+pub const OV_INV_DCOMP_2VIS: u32 = 16
+pub const OV_INV_DISPLAY_HIDE: u32 = 32
+pub const OV_INV_ALL: u32 = 63
+
+pub const MENU_FLAG_NONE: u32 = 0
+pub const MENU_FLAG_DISABLED: u32 = 1
+pub const MENU_FLAG_CHECKED: u32 = 2
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct DrawCmd {
+    pub op: u32 = 0
+    pub flags: u32 = 0
+    pub color: u32 = 0
+    pub aux0: u32 = 0
+    pub aux1: u32 = 0
+    pub aux2: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub p0: f32 = 0.0
+    pub p1: f32 = 0.0
+    pub p2: f32 = 0.0
+    pub p3: f32 = 0.0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct RunC {
+    pub y: i32 = 0
+    pub x0: i32 = 0
+    pub x1: i32 = 0
+    pub alpha: u32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct UiEvent {
+    pub win_kind: u32 = 0
+    pub kind: u32 = 0
+    pub win_handle: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub button: u32 = 0
+    pub mods: u32 = 0
+    pub data1: i64 = 0
+    pub data2: i64 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct DeferPosItem {
+    pub pin_handle: u64 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub flags: u32 = 0
+    pub pad: u32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct MenuItemC {
+    pub id: u32 = 0
+    pub flags: u32 = 0
+    pub label_off: u32 = 0
+    pub label_len: u32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct TextMetrics {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub line_height: f32 = 0.0
+    pub pad: f32 = 0.0
+}
+
+pub struct RasterText {
+    pub bgra: Vec<u8> = []
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+pub extern service RenderSys {
+    fn init(d3d11_device: u64) -> u64 = "zshot_ren_init"
+    fn shutdown(ren: u64) = "zshot_ren_shutdown"
+
+    fn set_event_callback(
+        ren: u64,
+        cb: std.ffi.CFn<fn(native_render.UiEvent, u64)>,
+        user_data: u64,
+    ) = "zshot_ren_set_event_callback"
+    fn clear_event_callback(ren: u64) = "zshot_ren_clear_event_callback"
+    fn has_event_callback(ren: u64) -> i32 = "zshot_ren_has_event_callback"
+
+    fn overlay_create(ren: u64) -> u64 = "zshot_ren_overlay_create"
+    fn overlay_destroy(ren: u64, overlay: u64) = "zshot_ren_overlay_destroy"
+    fn overlay_hwnd(overlay: u64) -> u64 = "zshot_ren_overlay_hwnd"
+    fn overlay_show_freeze(
+        ren: u64,
+        overlay: u64,
+        sdr_texture: u64,
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+    ) -> i32 = "zshot_ren_overlay_show_freeze"
+    fn overlay_hide(ren: u64, overlay: u64) = "zshot_ren_overlay_hide"
+    fn overlay_is_visible(overlay: u64) -> i32 = "zshot_ren_overlay_is_visible"
+    fn overlay_set_cutout(
+        overlay: u64,
+        hole_x: i32,
+        hole_y: i32,
+        hole_w: i32,
+        hole_h: i32,
+        keep_x: i32,
+        keep_y: i32,
+        keep_w: i32,
+        keep_h: i32,
+    ) = "zshot_ren_overlay_set_cutout"
+    fn overlay_set_cursor(overlay: u64, cursor_id: u32) = "zshot_ren_overlay_set_cursor"
+    fn overlay_set_ime_pos(overlay: u64, x: i32, y: i32) = "zshot_ren_overlay_set_ime_pos"
+    fn overlay_sample_pixel(
+        overlay: u64,
+        x: i32,
+        y: i32,
+        mut out_argb: u32,
+    ) -> i32 = "zshot_ren_overlay_sample_pixel"
+    fn overlay_cached_pixel(
+        overlay: u64,
+        mut out_x: i32,
+        mut out_y: i32,
+        mut out_argb: u32,
+    ) -> i32 = "zshot_ren_overlay_cached_pixel"
+
+    fn present(
+        ren: u64,
+        win_handle: u64,
+        cmds: [native_render.DrawCmd],
+        text_blob: [u8],
+        runs: [native_render.RunC],
+        wait_and_signal: i32,
+    ) -> i32 = "zshot_ren_present"
+
+    fn upload_image(ren: u64, img_id: u32, bgra: [u8], w: u32, h: u32) -> u32 = "zshot_ren_upload_image"
+    fn release_image(ren: u64, img_id: u32) = "zshot_ren_release_image"
+
+    fn pin_create(ren: u64, x: i32, y: i32, w: i32, h: i32, no_activate: i32) -> u64 = "zshot_ren_pin_create"
+    fn pin_destroy(ren: u64, pin_handle: u64) = "zshot_ren_pin_destroy"
+    fn pin_hwnd(pin_handle: u64) -> u64 = "zshot_ren_pin_hwnd"
+    fn pin_set_visible(pin_handle: u64, visible: i32) = "zshot_ren_pin_set_visible"
+    fn pin_set_cursor(pin_handle: u64, cursor_id: u32) = "zshot_ren_pin_set_cursor"
+    fn pin_set_ime_pos(pin_handle: u64, x: i32, y: i32) = "zshot_ren_pin_set_ime_pos"
+    fn pin_get_rect(
+        pin_handle: u64,
+        mut out_x: i32,
+        mut out_y: i32,
+        mut out_w: i32,
+        mut out_h: i32,
+    ) -> i32 = "zshot_ren_pin_get_rect"
+    fn pin_set_rect(pin_handle: u64, x: i32, y: i32, w: i32, h: i32) -> i32 = "zshot_ren_pin_set_rect"
+    fn pin_defer_pos(items: [native_render.DeferPosItem]) -> i32 = "zshot_ren_pin_defer_pos"
+    fn show_popup_menu(
+        owner_win: u64,
+        sx: i32,
+        sy: i32,
+        items: [native_render.MenuItemC],
+        labels_utf8: [u8],
+    ) -> u32 = "zshot_ren_show_popup_menu"
+
+    fn settings_open(ren: u64, w: i32, h: i32, min_w: i32, min_h: i32) -> u64 = "zshot_ren_settings_open"
+    fn settings_close(ren: u64, settings_handle: u64) = "zshot_ren_settings_close"
+    fn settings_hwnd(settings_handle: u64) -> u64 = "zshot_ren_settings_hwnd"
+    fn settings_focus(settings_handle: u64) = "zshot_ren_settings_focus"
+    fn settings_set_cursor(settings_handle: u64, cursor_id: u32) = "zshot_ren_settings_set_cursor"
+    fn settings_set_ime_pos(settings_handle: u64, x: i32, y: i32) = "zshot_ren_settings_set_ime_pos"
+
+    fn win_dpi_scale(win_handle: u64) -> f32 = "zshot_ren_win_dpi_scale"
+    fn win_set_timer(win_handle: u64, timer_id: u32, interval_ms: u32) -> i32 = "zshot_ren_win_set_timer"
+    fn win_kill_timer(win_handle: u64, timer_id: u32) = "zshot_ren_win_kill_timer"
+
+    fn poll_events(ren: u64, wait_ms: u32, mut out: [native_render.UiEvent]) -> u64 = "zshot_ren_poll_events"
+    fn ime_preedit(ren: u64, mut out: [u8]) -> u64 = "zshot_ren_ime_preedit"
+    fn ime_commit(ren: u64, mut out: [u8]) -> u64 = "zshot_ren_ime_commit"
+
+    fn measure_text(ren: u64, utf8: [u8], font_px: f32, max_w: f32, flags: u32) -> native_render.TextMetrics = "zshot_ren_measure_text"
+    fn raster_text_bgra(
+        ren: u64,
+        utf8: [u8],
+        font_px: f32,
+        argb: u32,
+        flags: u32,
+        w: u32,
+        h: u32,
+        mut dst: [u8],
+    ) -> u64 = "zshot_ren_raster_text_bgra"
+
+    fn qpc_us() -> u64 = "zshot_ren_qpc_us"
+    fn last_commit_us(ren: u64) -> u64 = "zshot_ren_last_commit_us"
+    fn virtual_size(mut out_w: i32, mut out_h: i32) = "zshot_ren_virtual_size"
+    fn create_test_texture(ren: u64, w: u32, h: u32, argb: u32) -> u64 = "zshot_ren_create_test_texture"
+    fn release_test_texture(tex: u64) = "zshot_ren_release_test_texture"
+    fn verify_overlay_invariants(overlay: u64) -> u32 = "zshot_ren_verify_overlay_invariants"
+
+    @c_symbol("zshot_ren_cb_test_event")
+    fn test_event_cb_sym() -> std.ffi.CFn<fn(native_render.UiEvent, u64)>
+}
+
+// ---- Ergonomic Safe Blood Wrappers ------------------------------------------
+
+pub struct DrawList {
+    pub cmds: Vec<native_render.DrawCmd> = []
+    pub text: Vec<u8> = []
+    pub runs: Vec<native_render.RunC> = []
+}
+
+pub fn DrawList.new() -> native_render.DrawList {
+    native_render.DrawList {
+        cmds: Vec.with_capacity(64),
+        text: Vec.with_capacity(512),
+        runs: Vec.with_capacity(256),
+    }
+}
+
+pub fn DrawList.clear(mut dl: native_render.DrawList) {
+    dl.cmds.clear()
+    dl.text.clear()
+    dl.runs.clear()
+}
+
+pub fn DrawList.dim_except(mut dl: native_render.DrawList, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_DIM_EXCEPT,
+        color,
+        x,
+        y,
+        w,
+        h,
+    })
+}
+
+pub fn DrawList.fill_rect(mut dl: native_render.DrawList, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_FILL_RECT,
+        color,
+        x,
+        y,
+        w,
+        h,
+        p0: radius,
+    })
+}
+
+pub fn DrawList.stroke_rect(
+    mut dl: native_render.DrawList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    stroke_w: f32,
+    color: u32,
+) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_STROKE_RECT,
+        color,
+        x,
+        y,
+        w,
+        h,
+        p0: radius,
+        p1: stroke_w,
+    })
+}
+
+pub fn DrawList.stroke_rect_dashed(
+    mut dl: native_render.DrawList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    stroke_w: f32,
+    dash_phase: f32,
+    color: u32,
+) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_STROKE_RECT,
+        flags: 1u32,
+        color,
+        x,
+        y,
+        w,
+        h,
+        p0: radius,
+        p1: stroke_w,
+        p2: dash_phase,
+    })
+}
+
+pub fn DrawList.line(mut dl: native_render.DrawList, x0: f32, y0: f32, x1: f32, y1: f32, stroke_w: f32, color: u32) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_LINE,
+        color,
+        x: x0,
+        y: y0,
+        w: x1,
+        h: y1,
+        p0: stroke_w,
+    })
+}
+
+pub fn DrawList.marching_ants(
+    mut dl: native_render.DrawList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    elapsed_s: f32,
+    scale: f32,
+    color: u32,
+) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_MARCHING_ANTS,
+        color,
+        x,
+        y,
+        w,
+        h,
+        p0: elapsed_s,
+        p1: scale,
+        p2: 5.0,
+    })
+}
+
+pub fn DrawList.shadow_rect(
+    mut dl: native_render.DrawList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    blur: f32,
+    offset_y: f32,
+    color: u32,
+) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_SHADOW_RECT,
+        color,
+        x,
+        y,
+        w,
+        h,
+        p0: radius,
+        p1: blur,
+        p2: offset_y,
+    })
+}
+
+pub fn DrawList.arrow(mut dl: native_render.DrawList, x0: f32, y0: f32, x1: f32, y1: f32, stroke_w: f32, color: u32) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_ARROW,
+        color,
+        x: x0,
+        y: y0,
+        w: x1,
+        h: y1,
+        p0: stroke_w,
+    })
+}
+
+pub fn DrawList.fill_ellipse(mut dl: native_render.DrawList, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_FILL_ELLIPSE,
+        color,
+        x,
+        y,
+        w,
+        h,
+    })
+}
+
+pub fn DrawList.stroke_ellipse(mut dl: native_render.DrawList, x: f32, y: f32, w: f32, h: f32, stroke_w: f32, color: u32) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_STROKE_ELLIPSE,
+        color,
+        x,
+        y,
+        w,
+        h,
+        p1: stroke_w,
+    })
+}
+
+pub fn DrawList.icon(mut dl: native_render.DrawList, x: f32, y: f32, w: f32, h: f32, icon_id: u32, color: u32) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_ICON,
+        color,
+        aux0: icon_id,
+        x,
+        y,
+        w,
+        h,
+    })
+}
+
+pub fn DrawList.text(
+    mut dl: native_render.DrawList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: str,
+    font_px: f32,
+    color: u32,
+    flags: u32,
+) {
+    let off = dl.text.len().to_u32()
+    let n = s.len()
+    for i in 0..n {
+        dl.text.push(s.byte(i))
+    }
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_TEXT,
+        flags,
+        color,
+        aux0: off,
+        aux1: n.to_u32(),
+        x,
+        y,
+        w,
+        h,
+        p0: font_px,
+    })
+}
+
+pub fn DrawList.magnifier(
+    mut dl: native_render.DrawList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cx: f32,
+    cy: f32,
+    zoom: f32,
+    show_pill: bool,
+) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_MAGNIFIER,
+        flags: if show_pill { 1u32 } else { 0u32 },
+        x,
+        y,
+        w,
+        h,
+        p0: cx,
+        p1: cy,
+        p2: zoom,
+    })
+}
+
+pub fn DrawList.coverage_runs(
+    mut dl: native_render.DrawList,
+    ox: f32,
+    oy: f32,
+    scale: f32,
+    color: u32,
+    runs_slice: [native_render.RunC],
+) {
+    let off = dl.runs.len().to_u32()
+    let n = runs_slice.len()
+    for i in 0..n {
+        dl.runs.push(runs_slice[i])
+    }
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_COVERAGE_RUNS,
+        color,
+        aux0: off,
+        aux1: n.to_u32(),
+        x: ox,
+        y: oy,
+        p0: scale,
+    })
+}
+
+pub fn DrawList.image_bgra(
+    mut dl: native_render.DrawList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    img_id: u32,
+    alpha: f32,
+    nearest: bool,
+) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_IMAGE_BGRA,
+        flags: if nearest { 2u32 } else { 0u32 },
+        aux0: img_id,
+        x,
+        y,
+        w,
+        h,
+        p0: alpha,
+    })
+}
+
+pub fn DrawList.clip_push(mut dl: native_render.DrawList, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_CLIP_PUSH,
+        x,
+        y,
+        w,
+        h,
+        p0: radius,
+    })
+}
+
+pub fn DrawList.clip_pop(mut dl: native_render.DrawList) {
+    dl.cmds.push(native_render.DrawCmd {
+        op: native_render.CMD_CLIP_POP,
+    })
+}
+
+pub fn DrawList.present(
+    dl: native_render.DrawList,
+    ren: u64,
+    win_handle: u64,
+    wait_and_signal: bool,
+) -> bool needs { native_render.RenderSys } {
+    let ok = native_render.RenderSys.present(
+        ren,
+        win_handle,
+        dl.cmds,
+        dl.text,
+        dl.runs,
+        if wait_and_signal { 1i32 } else { 0i32 },
+    )
+    ok != 0i32
+}
+
+pub struct MenuBuilder {
+    pub items: Vec<native_render.MenuItemC> = []
+    pub labels: Vec<u8> = []
+}
+
+pub fn MenuBuilder.new() -> native_render.MenuBuilder {
+    native_render.MenuBuilder {}
+}
+
+pub fn MenuBuilder.separator(mut mb: native_render.MenuBuilder) {
+    mb.items.push(native_render.MenuItemC { id: 0u32 })
+}
+
+pub fn MenuBuilder.item(mut mb: native_render.MenuBuilder, id: u32, label: str) {
+    mb.item_with_flags(id, label, native_render.MENU_FLAG_NONE)
+}
+
+pub fn MenuBuilder.item_with_flags(
+    mut mb: native_render.MenuBuilder,
+    id: u32,
+    label: str,
+    flags: u32,
+) {
+    let off = mb.labels.len().to_u32()
+    let n = label.len()
+    for i in 0..n {
+        mb.labels.push(label.byte(i))
+    }
+    mb.items.push(native_render.MenuItemC {
+        id,
+        flags,
+        label_off: off,
+        label_len: n.to_u32(),
+    })
+}
+
+pub fn MenuBuilder.show(
+    mb: native_render.MenuBuilder,
+    owner_win: u64,
+    sx: i32,
+    sy: i32,
+) -> u32 needs { native_render.RenderSys } {
+    native_render.RenderSys.show_popup_menu(owner_win, sx, sy, mb.items, mb.labels)
+}
+
+/// Measures and rasterizes UTF-8 text via DirectWrite + D2D1 + WIC (`Microsoft YaHei UI`)
+/// into a tight premultiplied BGRA8 buffer (`width * height * 4`).
+pub fn raster_text(
+    ren: u64,
+    text: str,
+    font_px: f32,
+    argb: u32,
+    flags: u32,
+) -> native_render.RasterText needs { native_render.RenderSys } {
+    if text.is_empty() {
+        return native_render.RasterText {}
+    }
+    let m = native_render.RenderSys.measure_text(ren, text, font_px, 0.0, flags)
+    let w_i = (m.width + 0.999).to_i32()
+    let h_i = (m.height + 0.999).to_i32()
+    let w: u32 = if w_i < 1i32 { 1u32 } else { w_i.to_u32() }
+    let h: u32 = if h_i < 1i32 { 1u32 } else { h_i.to_u32() }
+    let need = (w.to_u64() * h.to_u64() * 4u64)
+    let buf: Vec<u8> = Vec.with_capacity(need)
+    for _ in 0..need {
+        buf.push(0u8)
+    }
+    let written = native_render.RenderSys.raster_text_bgra(
+        ren, text, font_px, argb, flags, w, h, mut buf,
+    )
+    if written != need {
+        return native_render.RasterText {}
+    }
+    native_render.RasterText { bgra: buf, width: w, height: h }
+}
+
+// ---- Test-only @c_fn callback & helpers -------------------------------------
+
+@c_fn("zshot_ren_cb_test_event")
+pub fn test_event_cb(ev: native_render.UiEvent, user_data: u64) {
+    if ev.kind == native_render.UI_EV_READY_SENTINEL && ev.win_kind == native_render.WIN_OVERLAY && user_data != 0u64 {
+        provide { native_render.RenderSys } {
+            native_render.RenderSys.clear_event_callback(user_data)
+        }
+    }
+}
+
+priv fn build_full_overlay_frame(mut dl: native_render.DrawList, elapsed: f32) {
+    dl.clear()
+    // 1. 4-rect dim mask around selection
+    dl.dim_except(200.0, 140.0, 640.0, 400.0, 0x33000000u32)
+    // 2. Clockwise marching ants border
+    dl.marching_ants(200.0, 140.0, 640.0, 400.0, elapsed, 1.0, 0xFFFFFFFFu32)
+    // 3. 8 resize handles
+    dl.fill_rect(197.0, 137.0, 6.0, 6.0, 0.0, 0xFFFFFFFFu32)
+    dl.fill_rect(837.0, 137.0, 6.0, 6.0, 0.0, 0xFFFFFFFFu32)
+    dl.fill_rect(197.0, 537.0, 6.0, 6.0, 0.0, 0xFFFFFFFFu32)
+    dl.fill_rect(837.0, 537.0, 6.0, 6.0, 0.0, 0xFFFFFFFFu32)
+    dl.fill_rect(517.0, 137.0, 6.0, 6.0, 0.0, 0xFFFFFFFFu32)
+    dl.fill_rect(517.0, 537.0, 6.0, 6.0, 0.0, 0xFFFFFFFFu32)
+    dl.fill_rect(197.0, 337.0, 6.0, 6.0, 0.0, 0xFFFFFFFFu32)
+    dl.fill_rect(837.0, 337.0, 6.0, 6.0, 0.0, 0xFFFFFFFFu32)
+    // 4. Annotation layer clipped to selection
+    dl.clip_push(200.0, 140.0, 640.0, 400.0, 0.0)
+    dl.stroke_rect(240.0, 180.0, 180.0, 110.0, 0.0, 4.0, 0xFFFA3C3Cu32)
+    dl.arrow(460.0, 220.0, 680.0, 340.0, 4.0, 0xFFFA3C3Cu32)
+    let runs: Vec<native_render.RunC> = [
+        native_render.RunC { y: 360, x0: 250, x1: 350, alpha: 255u32 },
+        native_render.RunC { y: 361, x0: 250, x1: 350, alpha: 180u32 },
+    ]
+    dl.coverage_runs(0.0, 0.0, 1.0, 0xFF3B82F6u32, runs)
+    dl.text(260.0, 400.0, 300.0, 32.0, "标注预览 Hello", 20.0, 0xFFFA3C3Cu32, 0u32)
+    dl.clip_pop()
+    // 5. GPU 15x15 pixel magnifier with RGB/HEX readout pill
+    dl.magnifier(860.0, 560.0, 150.0, 150.0, 520.0, 340.0, 10.0, true)
+    // 6. Floating light toolbar with drop shadow & all 16 toolbar icons
+    dl.shadow_rect(200.0, 548.0, 650.0, 44.0, 12.0, 12.0, 4.0, 0x20191A1Du32)
+    dl.fill_rect(200.0, 548.0, 650.0, 44.0, 12.0, 0xF0FFFFFFu32)
+    dl.stroke_rect(200.0, 548.0, 650.0, 44.0, 12.0, 1.0, 0x0F000000u32)
+    for idx in 0..16u32 {
+        let bx = 204.0 + idx.to_f32() * 38.0
+        dl.icon(bx + 8.0, 558.0, 20.0, 20.0, idx, 0xFF1C1D21u32)
+    }
+    // 7. Coord pill
+    dl.fill_rect(204.0, 144.0, 150.0, 22.0, 4.0, 0xCC000000u32)
+    dl.text(
+        208.0,
+        144.0,
+        142.0,
+        22.0,
+        "X:200 Y:140 640x400",
+        12.0,
+        0xFFFFFFFFu32,
+        native_render.TEXT_VALIGN_CENTER | native_render.TEXT_MONO,
+    )
+}
+
+test "dwrite text rasterizer CJK and ASCII" {
+    provide { native_render.RenderSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+
+        // Measure + rasterize mixed CJK & ASCII in #FA3C3C
+        let r = native_render.raster_text(ren, "截图标注 Hello 123", 20.0, 0xFFFA3C3Cu32, 0u32)
+        assert r.width > 80u32
+        assert r.height > 16u32
+        assert r.bgra.len() == (r.width.to_u64() * r.height.to_u64() * 4u64)
+
+        let non_empty: u64 = 0
+        let red_dominant: u64 = 0
+        let px_count = r.width.to_u64() * r.height.to_u64()
+        for i in 0..px_count {
+            let off = i * 4u64
+            let b = r.bgra[off]
+            let r_ch = r.bgra[off + 2u64]
+            let a = r.bgra[off + 3u64]
+            if a > 0u8 {
+                non_empty += 1u64
+                if a > 128u8 && r_ch > b {
+                    red_dominant += 1u64
+                }
+            }
+        }
+        assert non_empty > 100u64
+        assert red_dominant > 50u64
+
+        // Monospace measurement check
+        let mono = native_render.RenderSys.measure_text(
+            ren, "X:1920 Y:1080 #FA3C3C", 12.0, 400.0, native_render.TEXT_MONO,
+        )
+        assert mono.width > 60.0 && mono.height > 10.0
+
+        native_render.RenderSys.shutdown(ren)
+    }
+}
+
+test "dcomp overlay 2-visual init present hide and T5-T6 timing" {
+    provide { native_render.RenderSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+
+        let ov = native_render.RenderSys.overlay_create(ren)
+        assert ov != 0u64
+        assert native_render.RenderSys.overlay_hwnd(ov) != 0u64
+        assert native_render.RenderSys.overlay_is_visible(ov) == 0i32
+
+        // Verify WDA_EXCLUDEFROMCAPTURE, TOPMOST, TOOLWINDOW, NOREDIR, 2-visual tree, WM_DISPLAYCHANGE hide guard
+        let inv = native_render.RenderSys.verify_overlay_invariants(ov)
+        assert inv == native_render.OV_INV_ALL
+
+        // Create a real full virtual-screen GPU BGRA8 freeze texture (e.g. 3840x2160, 0xFF22AAEE)
+        let vw: i32 = 0
+        let vh: i32 = 0
+        native_render.RenderSys.virtual_size(mut vw, mut vh)
+        let tex = native_render.RenderSys.create_test_texture(ren, vw.to_u32(), vh.to_u32(), 0xFF22AAEEu32)
+        assert tex != 0u64
+
+        let dl = native_render.DrawList.new()
+        native_render.build_full_overlay_frame(mut dl, 0.25)
+
+        // Cold T5->T6 measurement: show_freeze + D2D1 present + Commit + WaitForCommitCompletion (T6)
+        let t5_cold = native_render.RenderSys.qpc_us()
+        let shown = native_render.RenderSys.overlay_show_freeze(ren, ov, tex, 0, 0, vw, vh)
+        let t_after_show_cold = native_render.RenderSys.qpc_us()
+        assert shown == 1i32
+        assert native_render.RenderSys.overlay_is_visible(ov) == 1i32
+        let ok_cold = dl.present(ren, ov, true)
+        let t6_cold = native_render.RenderSys.last_commit_us(ren)
+        let t_end_cold = native_render.RenderSys.qpc_us()
+        assert ok_cold
+        let cold_t5_t6_us = t6_cold - t5_cold
+        let cold_show_us = t_after_show_cold - t5_cold
+        let cold_t6_act_us = t_end_cold - t6_cold
+        let _ = dbg("overlay_${vw}x${vh}_cold_T5_T6_us=${cold_t5_t6_us}_show=${cold_show_us}_activate=${cold_t6_act_us}")
+
+        // Verify GPU 1x1 pixel sampler matches test texture color exactly
+        let px_argb: u32 = 0u32
+        let sampled = native_render.RenderSys.overlay_sample_pixel(ov, 520, 340, mut px_argb)
+        assert sampled == 1i32
+        assert px_argb == 0xFF22AAEEu32
+
+        // Verify WM_APP+32 ready sentinel arrived in event queue
+        let evs: Vec<native_render.UiEvent> = Vec.with_capacity(32)
+        for _ in 0..32u64 {
+            evs.push(native_render.UiEvent {})
+        }
+        let n_ev = native_render.RenderSys.poll_events(ren, 20u32, mut evs)
+        let saw_sentinel = false
+        for i in 0..n_ev {
+            if evs[i].kind == native_render.UI_EV_READY_SENTINEL {
+                saw_sentinel = true
+            }
+        }
+        assert saw_sentinel
+
+        // Exercise long-capture cutout + keep-toolbar region & IME/cursor setters
+        native_render.RenderSys.overlay_set_cutout(ov, 200, 140, 640, 400, 200, 548, 650, 44)
+        native_render.RenderSys.overlay_set_cutout(ov, 0, 0, 0, 0, 0, 0, 0, 0)
+        native_render.RenderSys.overlay_set_cursor(ov, native_render.CURSOR_IBEAM)
+        native_render.RenderSys.overlay_set_ime_pos(ov, 260, 400)
+
+        // Hide and re-verify WM_DISPLAYCHANGE does not unhide!
+        native_render.RenderSys.overlay_hide(ren, ov)
+        assert native_render.RenderSys.overlay_is_visible(ov) == 0i32
+        assert native_render.RenderSys.verify_overlay_invariants(ov) == native_render.OV_INV_ALL
+
+        // Measure 10 warm show -> present -> hide cycles (T5->T6 at full virtual-screen resolution!)
+        let warm_sum: u64 = 0u64
+        let warm_show_sum: u64 = 0u64
+        let warm_pres_sum: u64 = 0u64
+        let warm_act_sum: u64 = 0u64
+        let warm_frame_sum: u64 = 0u64
+        let warm_min: u64 = 999999999u64
+        let warm_max: u64 = 0u64
+        for iter in 0..10u32 {
+            native_render.build_full_overlay_frame(mut dl, iter.to_f32() * 0.033)
+            let t5 = native_render.RenderSys.qpc_us()
+            let s = native_render.RenderSys.overlay_show_freeze(ren, ov, tex, 0, 0, vw, vh)
+            let t_sh = native_render.RenderSys.qpc_us()
+            assert s == 1i32
+            let p = dl.present(ren, ov, true)
+            let t6 = native_render.RenderSys.last_commit_us(ren)
+            let t_end = native_render.RenderSys.qpc_us()
+            assert p
+            // Also measure pure interactive UI frame repaint while visible (no wait_for_commit)
+            let tf0 = native_render.RenderSys.qpc_us()
+            assert dl.present(ren, ov, false)
+            let tf1 = native_render.RenderSys.qpc_us()
+            warm_frame_sum += (tf1 - tf0)
+            let dt = t6 - t5
+            warm_sum += dt
+            warm_show_sum += (t_sh - t5)
+            warm_pres_sum += (t6 - t_sh)
+            warm_act_sum += (t_end - t6)
+            if dt < warm_min { warm_min = dt }
+            if dt > warm_max { warm_max = dt }
+            let _ = native_render.RenderSys.poll_events(ren, 0u32, mut evs)
+            native_render.RenderSys.overlay_hide(ren, ov)
+        }
+        let warm_avg = warm_sum / 10u64
+        let warm_show_avg = warm_show_sum / 10u64
+        let warm_pres_avg = warm_pres_sum / 10u64
+        let warm_act_avg = warm_act_sum / 10u64
+        let warm_frame_avg = warm_frame_sum / 10u64
+        let _ = dbg("overlay_${vw}x${vh}_warm_T5_T6_us_avg=${warm_avg}_show=${warm_show_avg}_commit=${warm_pres_avg}_act=${warm_act_avg}_frame=${warm_frame_avg}_min=${warm_min}_max=${warm_max}")
+
+        // Also verify zero-alloc direct @c_fn callback path (clears itself on READY_SENTINEL!)
+        let cb = native_render.RenderSys.test_event_cb_sym()
+        native_render.RenderSys.set_event_callback(ren, cb, ren)
+        assert native_render.RenderSys.has_event_callback(ren) == 1i32
+        let _ = native_render.RenderSys.overlay_show_freeze(ren, ov, tex, 0, 0, vw, vh)
+        assert dl.present(ren, ov, true)
+        let _ = native_render.RenderSys.poll_events(ren, 20u32, mut evs)
+        assert native_render.RenderSys.has_event_callback(ren) == 0i32
+        native_render.RenderSys.overlay_hide(ren, ov)
+
+        native_render.RenderSys.release_test_texture(tex)
+        native_render.RenderSys.overlay_destroy(ren, ov)
+        native_render.RenderSys.shutdown(ren)
+    }
+}
+
+test "pin windows DeferWindowPos toolbar and settings lifecycle" {
+    provide { native_render.RenderSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+
+        // Upload 64x64 opaque BGRA test image
+        let img_buf: Vec<u8> = Vec.with_capacity(64 * 64 * 4)
+        for _ in 0..(64u64 * 64u64) {
+            img_buf.push(0xE0u8)
+            img_buf.push(0x90u8)
+            img_buf.push(0x40u8)
+            img_buf.push(0xFFu8)
+        }
+        let img_id = native_render.RenderSys.upload_image(ren, 0u32, img_buf, 64u32, 64u32)
+        assert img_id != 0u32
+
+        // Create 2 pin windows + 1 non-activating PinToolbar
+        let p1 = native_render.RenderSys.pin_create(ren, 100, 100, 160, 120, 0i32)
+        let p2 = native_render.RenderSys.pin_create(ren, 260, 100, 160, 120, 0i32)
+        let ptb = native_render.RenderSys.pin_create(ren, 100, 228, 360, 44, 1i32)
+        assert p1 != 0u64 && p2 != 0u64 && ptb != 0u64
+        assert native_render.RenderSys.pin_hwnd(p1) != 0u64
+        assert native_render.RenderSys.pin_hwnd(p2) != 0u64
+        assert native_render.RenderSys.pin_hwnd(ptb) != 0u64
+
+        // Render pin content + rounded clip + 1px border + seam badge + close badge
+        let dl = native_render.DrawList.new()
+        dl.clip_push(0.0, 0.0, 160.0, 120.0, 6.0)
+        dl.image_bgra(0.0, 0.0, 160.0, 120.0, img_id, 1.0, false)
+        dl.clip_pop()
+        dl.stroke_rect(0.0, 0.0, 160.0, 120.0, 6.0, 1.0, 0xB3FFFFFFu32)
+        dl.fill_ellipse(132.0, 6.0, 22.0, 22.0, 0x8C000000u32)
+        dl.icon(137.0, 11.0, 12.0, 12.0, native_render.ICON_CLOSE, 0xFFFFFFFFu32)
+        assert dl.present(ren, p1, false)
+        assert dl.present(ren, p2, false)
+
+        // Render 12-item non-activating PinToolbar
+        dl.clear()
+        dl.fill_rect(0.0, 0.0, 360.0, 44.0, 10.0, 0xF0FFFFFFu32)
+        dl.icon(10.0, 12.0, 20.0, 20.0, native_render.ICON_SELECT, 0xFF548CFFu32)
+        dl.icon(48.0, 12.0, 20.0, 20.0, native_render.ICON_RECT, 0xFF1C1D21u32)
+        assert dl.present(ren, ptb, false)
+
+        // Synchronized DeferWindowPos move of both pins by (+40, +30)
+        let batch: Vec<native_render.DeferPosItem> = [
+            native_render.DeferPosItem { pin_handle: p1, x: 140, y: 130, w: 160, h: 120, flags: 1u32 },
+            native_render.DeferPosItem { pin_handle: p2, x: 300, y: 130, w: 160, h: 120, flags: 1u32 },
+        ]
+        assert native_render.RenderSys.pin_defer_pos(batch) == 1i32
+
+        let rx: i32 = 0
+        let ry: i32 = 0
+        let rw: i32 = 0
+        let rh: i32 = 0
+        assert native_render.RenderSys.pin_get_rect(p1, mut rx, mut ry, mut rw, mut rh) == 1i32
+        assert rx == 140 && ry == 130 && rw == 160 && rh == 120
+
+        assert native_render.RenderSys.pin_get_rect(p2, mut rx, mut ry, mut rw, mut rh) == 1i32
+        assert rx == 300 && ry == 130 && rw == 160 && rh == 120
+
+        // Exercise Settings window open + render all 11 settings icons + close
+        let sw = native_render.RenderSys.settings_open(ren, 920, 660, 720, 480)
+        assert sw != 0u64
+        assert native_render.RenderSys.settings_hwnd(sw) != 0u64
+        let dpi = native_render.RenderSys.win_dpi_scale(sw)
+        assert dpi >= 0.5 && dpi <= 4.0
+
+        dl.clear()
+        dl.fill_rect(0.0, 0.0, 920.0, 660.0, 0.0, 0xFFF3F3F3u32)
+        dl.fill_rect(0.0, 0.0, 168.0, 660.0, 0.0, 0xFFEBEBEBu32)
+        dl.text(20.0, 16.0, 128.0, 28.0, "Zshot 设置", 18.0, 0xFF1C1D21u32, native_render.TEXT_BOLD)
+        for idx in 16..27u32 {
+            let y_pos = 64.0 + (idx - 16u32).to_f32() * 32.0
+            dl.icon(20.0, y_pos, 18.0, 18.0, idx, 0xFF6B6F78u32)
+        }
+        assert dl.present(ren, sw, false)
+        native_render.RenderSys.settings_focus(sw)
+        native_render.RenderSys.settings_set_cursor(sw, native_render.CURSOR_HAND)
+        native_render.RenderSys.settings_set_ime_pos(sw, 240, 180)
+        native_render.RenderSys.settings_close(ren, sw)
+
+        native_render.RenderSys.pin_destroy(ren, ptb)
+        native_render.RenderSys.pin_destroy(ren, p2)
+        native_render.RenderSys.pin_destroy(ren, p1)
+        native_render.RenderSys.release_image(ren, img_id)
+        native_render.RenderSys.shutdown(ren)
+    }
+}
+
+test "menu builder and off-UI standalone text rasterizer" {
+    let mb = native_render.MenuBuilder.new()
+    mb.item(1u32, "复制\tCtrl+C")
+    mb.item(2u32, "保存\tCtrl+S")
+    mb.separator()
+    mb.item(3u32, "标注\tCtrl+E")
+    mb.item(6u32, "确认拼接\tEnter")
+    mb.item(7u32, "从组中拆开\tCtrl+D")
+    mb.item_with_flags(8u32, "实际大小", native_render.MENU_FLAG_CHECKED)
+    mb.separator()
+    mb.item(9u32, "关闭\tEsc")
+    mb.item(10u32, "关闭全部钉图")
+    assert mb.items.len() == 10u64
+    assert mb.items[2].id == 0u32
+    assert mb.items[6].flags == native_render.MENU_FLAG_CHECKED
+    assert mb.labels.len() > 60u64
+
+    // Standalone off-UI export thread text rasterizer (ren == 0u64 -> no UI D2D1 context touched!)
+    provide { native_render.RenderSys } {
+        let r = native_render.raster_text(0u64, "离线导出文字 Export", 20.0, 0xFF3B82F6u32, 0u32)
+        assert r.width > 90u32 && r.height > 16u32
+        let blue_dominant: u64 = 0u64
+        let n = r.width.to_u64() * r.height.to_u64()
+        for i in 0..n {
+            let off = i * 4u64
+            let b = r.bgra[off]
+            let r_ch = r.bgra[off + 2u64]
+            let a = r.bgra[off + 3u64]
+            if a > 128u8 && b > r_ch {
+                blue_dominant += 1u64
+            }
+        }
+        assert blue_dominant > 50u64
+    }
+}
+
+test "regression image slot release and reuse no aliasing" {
+    provide { native_render.RenderSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+
+        let buf_a: Vec<u8> = Vec.with_capacity(32 * 32 * 4)
+        for _ in 0..(32u64 * 32u64) {
+            buf_a.push(0x20u8)
+            buf_a.push(0x40u8)
+            buf_a.push(0xE0u8)
+            buf_a.push(0xFFu8)
+        }
+        let buf_b: Vec<u8> = Vec.with_capacity(32 * 32 * 4)
+        for _ in 0..(32u64 * 32u64) {
+            buf_b.push(0xE0u8)
+            buf_b.push(0x60u8)
+            buf_b.push(0x20u8)
+            buf_b.push(0xFFu8)
+        }
+        let buf_big: Vec<u8> = Vec.with_capacity(64 * 48 * 4)
+        for _ in 0..(64u64 * 48u64) {
+            buf_big.push(0x30u8)
+            buf_big.push(0xD0u8)
+            buf_big.push(0x50u8)
+            buf_big.push(0xFFu8)
+        }
+
+        // Upload 2 images, release the first (swap-pop moves id2 into slot 0 and zeroes tail slot 1)
+        let id1 = native_render.RenderSys.upload_image(ren, 0u32, buf_a, 32u32, 32u32)
+        let id2 = native_render.RenderSys.upload_image(ren, 0u32, buf_b, 32u32, 32u32)
+        assert id1 != 0u32 && id2 != 0u32 && id1 != id2
+        native_render.RenderSys.release_image(ren, id1)
+
+        // Reuse vacated tail slot with same dimensions (32x32), then release & reuse with different dimensions (64x48)
+        let id3 = native_render.RenderSys.upload_image(ren, 0u32, buf_a, 32u32, 32u32)
+        assert id3 != 0u32 && id3 != id2
+
+        let pin = native_render.RenderSys.pin_create(ren, 80, 80, 128, 96, 0i32)
+        assert pin != 0u64
+        let dl = native_render.DrawList.new()
+        dl.image_bgra(0.0, 0.0, 64.0, 64.0, id2, 1.0, false)
+        dl.image_bgra(64.0, 0.0, 64.0, 64.0, id3, 1.0, false)
+        assert dl.present(ren, pin, false)
+
+        native_render.RenderSys.release_image(ren, id3)
+        let id4 = native_render.RenderSys.upload_image(ren, 0u32, buf_big, 64u32, 48u32)
+        assert id4 != 0u32 && id4 != id2
+
+        dl.clear()
+        dl.image_bgra(0.0, 0.0, 64.0, 64.0, id2, 1.0, false)
+        dl.image_bgra(64.0, 0.0, 64.0, 48.0, id4, 1.0, false)
+        assert dl.present(ren, pin, false)
+
+        // Release both live images cleanly (would double-Release/UAF if swap-pop aliased bitmaps)
+        native_render.RenderSys.release_image(ren, id4)
+        native_render.RenderSys.release_image(ren, id2)
+        native_render.RenderSys.pin_destroy(ren, pin)
+        native_render.RenderSys.shutdown(ren)
+    }
+}
+
+test "regression magnifier pill resolves freeze color without manual sample" {
+    provide { native_render.RenderSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+        let ov = native_render.RenderSys.overlay_create(ren)
+        assert ov != 0u64
+
+        let tex = native_render.RenderSys.create_test_texture(ren, 640u32, 480u32, 0xFF33CC66u32)
+        assert tex != 0u64
+        assert native_render.RenderSys.overlay_show_freeze(ren, ov, tex, 0, 0, 640, 480) == 1i32
+
+        // Before any present or manual sample, cached pixel must be unset
+        let cx: i32 = -1
+        let cy: i32 = -1
+        let argb: u32 = 0u32
+        assert native_render.RenderSys.overlay_cached_pixel(ov, mut cx, mut cy, mut argb) == 0i32
+
+        // Present with CMD_MAGNIFIER(show_pill=true) WITHOUT calling overlay_sample_pixel first
+        let dl = native_render.DrawList.new()
+        dl.magnifier(20.0, 20.0, 150.0, 150.0, 320.0, 240.0, 10.0, true)
+        assert dl.present(ren, ov, false)
+
+        assert native_render.RenderSys.overlay_cached_pixel(ov, mut cx, mut cy, mut argb) == 1i32
+        assert cx == 320 && cy == 240
+        assert argb == 0xFF33CC66u32
+
+        // Also verify non-blocking warm path converges to a new coordinate (100, 80) without live-locking
+        dl.clear()
+        dl.magnifier(20.0, 20.0, 150.0, 150.0, 100.0, 80.0, 10.0, true)
+        let converged = false
+        for _ in 0..30u32 {
+            assert dl.present(ren, ov, false)
+            if native_render.RenderSys.overlay_cached_pixel(ov, mut cx, mut cy, mut argb) == 1i32 {
+                if cx == 100 && cy == 80 && argb == 0xFF33CC66u32 {
+                    converged = true
+                }
+            }
+        }
+        assert converged
+
+        native_render.RenderSys.overlay_hide(ren, ov)
+        native_render.RenderSys.release_test_texture(tex)
+        native_render.RenderSys.overlay_destroy(ren, ov)
+        native_render.RenderSys.shutdown(ren)
+    }
+}
+
+test "regression overlay_show_freeze with present false fires sentinel once" {
+    provide { native_render.RenderSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+        let ov = native_render.RenderSys.overlay_create(ren)
+        assert ov != 0u64
+
+        let tex = native_render.RenderSys.create_test_texture(ren, 640u32, 480u32, 0xFF4488EEu32)
+        assert tex != 0u64
+
+        // Drain any stale events (and verify hidden overlay create did NOT emit spurious RESIZE(1,1))
+        let evs: Vec<native_render.UiEvent> = Vec.with_capacity(32)
+        for _ in 0..32u64 {
+            evs.push(native_render.UiEvent {})
+        }
+        let n0 = native_render.RenderSys.poll_events(ren, 0u32, mut evs)
+        for i in 0..n0 {
+            assert evs[i].kind != native_render.UI_EV_RESIZE
+        }
+
+        // show_freeze arms sentinel_armed -> present(..., false) MUST still commit, activate, and post WM_APP+32 ONCE
+        assert native_render.RenderSys.overlay_show_freeze(ren, ov, tex, 0, 0, 640, 480) == 1i32
+        let dl = native_render.DrawList.new()
+        dl.stroke_rect(50.0, 50.0, 200.0, 120.0, 0.0, 2.0, 0xFF548CFFu32)
+        dl.arrow(60.0, 60.0, 220.0, 150.0, 1.0, 0xFFFA3C3Cu32)
+        assert dl.present(ren, ov, false)
+
+        let n1 = native_render.RenderSys.poll_events(ren, 20u32, mut evs)
+        let sentinels_1: u32 = 0u32
+        for i in 0..n1 {
+            if evs[i].kind == native_render.UI_EV_READY_SENTINEL {
+                sentinels_1 += 1u32
+            }
+        }
+        assert sentinels_1 == 1u32
+
+        // Second present(..., false) while visible must NOT fire READY_SENTINEL again
+        assert dl.present(ren, ov, false)
+        let n2 = native_render.RenderSys.poll_events(ren, 20u32, mut evs)
+        let sentinels_2: u32 = 0u32
+        for i in 0..n2 {
+            if evs[i].kind == native_render.UI_EV_READY_SENTINEL {
+                sentinels_2 += 1u32
+            }
+        }
+        assert sentinels_2 == 0u32
+
+        native_render.RenderSys.overlay_hide(ren, ov)
+        native_render.RenderSys.release_test_texture(tex)
+        native_render.RenderSys.overlay_destroy(ren, ov)
+        native_render.RenderSys.shutdown(ren)
+    }
+}

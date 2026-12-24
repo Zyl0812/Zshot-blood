@@ -1,0 +1,409 @@
+namespace core.geom
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct IRect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SelectionHitKind {
+    Outside
+    Inside
+    TopLeft
+    Top
+    TopRight
+    Right
+    BottomRight
+    Bottom
+    BottomLeft
+    Left
+}
+
+pub fn Point.new(x: f32, y: f32) -> core.geom.Point {
+    core.geom.Point { x, y }
+}
+
+pub fn Point.dist_sq(a: core.geom.Point, b: core.geom.Point) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+pub fn Point.dist(a: core.geom.Point, b: core.geom.Point) -> f32 {
+    std.f32.sqrt(a.dist_sq(b))
+}
+
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> core.geom.Rect {
+    core.geom.Rect { x, y, w, h }
+}
+
+pub fn Rect.is_empty(r: core.geom.Rect) -> bool {
+    r.w <= 0.0 || r.h <= 0.0
+}
+
+pub fn Rect.right(r: core.geom.Rect) -> f32 {
+    r.x + r.w
+}
+
+pub fn Rect.bottom(r: core.geom.Rect) -> f32 {
+    r.y + r.h
+}
+
+pub fn Rect.center(r: core.geom.Rect) -> core.geom.Point {
+    core.geom.Point {
+        x: r.x + r.w * 0.5,
+        y: r.y + r.h * 0.5,
+    }
+}
+
+pub fn Rect.area(r: core.geom.Rect) -> f32 {
+    if r.is_empty() { 0.0 } else { r.w * r.h }
+}
+
+pub fn Rect.contains(r: core.geom.Rect, p: core.geom.Point) -> bool {
+    p.x >= r.x && p.y >= r.y && p.x < r.right() && p.y < r.bottom()
+}
+
+pub fn Rect.normalized(x0: f32, y0: f32, x1: f32, y1: f32) -> core.geom.Rect {
+    let x = std.f32.min(x0, x1)
+    let y = std.f32.min(y0, y1)
+    core.geom.Rect {
+        x,
+        y,
+        w: std.f32.abs(x0 - x1),
+        h: std.f32.abs(y0 - y1),
+    }
+}
+
+pub fn Rect.intersect(a: core.geom.Rect, b: core.geom.Rect) -> Option<core.geom.Rect> {
+    let x0 = std.f32.max(a.x, b.x)
+    let y0 = std.f32.max(a.y, b.y)
+    let x1 = std.f32.min(a.right(), b.right())
+    let y1 = std.f32.min(a.bottom(), b.bottom())
+    if x1 <= x0 || y1 <= y0 {
+        .None
+    } else {
+        .Some(core.geom.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    }
+}
+
+pub fn Rect.union_rect(a: core.geom.Rect, b: core.geom.Rect) -> core.geom.Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = std.f32.min(a.x, b.x)
+    let y0 = std.f32.min(a.y, b.y)
+    let x1 = std.f32.max(a.right(), b.right())
+    let y1 = std.f32.max(a.bottom(), b.bottom())
+    core.geom.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+pub fn Rect.clamp_to(r: core.geom.Rect, bounds: core.geom.Rect) -> core.geom.Rect {
+    let x0 = clamp_f32(r.x, bounds.x, bounds.right())
+    let y0 = clamp_f32(r.y, bounds.y, bounds.bottom())
+    let x1 = clamp_f32(r.right(), x0, bounds.right())
+    let y1 = clamp_f32(r.bottom(), y0, bounds.bottom())
+    core.geom.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+pub fn Rect.to_irect_rounded(r: core.geom.Rect) -> core.geom.IRect {
+    let left = std.f32.round(r.x).to_i32()
+    let top = std.f32.round(r.y).to_i32()
+    let right = std.f32.round(r.right()).to_i32()
+    let bottom = std.f32.round(r.bottom()).to_i32()
+    let w = if right > left { right - left } else { 0i32 }
+    let h = if bottom > top { bottom - top } else { 0i32 }
+    core.geom.IRect { x: left, y: top, w, h }
+}
+
+pub fn IRect.new(x: i32, y: i32, w: i32, h: i32) -> core.geom.IRect {
+    core.geom.IRect { x, y, w, h }
+}
+
+pub fn IRect.from_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> core.geom.IRect {
+    core.geom.IRect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    }
+}
+
+pub fn IRect.left(r: core.geom.IRect) -> i32 { r.x }
+pub fn IRect.top(r: core.geom.IRect) -> i32 { r.y }
+pub fn IRect.right(r: core.geom.IRect) -> i32 { r.x + r.w }
+pub fn IRect.bottom(r: core.geom.IRect) -> i32 { r.y + r.h }
+
+pub fn IRect.is_empty(r: core.geom.IRect) -> bool {
+    r.w <= 0i32 || r.h <= 0i32
+}
+
+pub fn IRect.area(r: core.geom.IRect) -> i64 {
+    if r.w <= 0i32 || r.h <= 0i32 { return 0i64 }
+    r.w.to_i64() * r.h.to_i64()
+}
+
+pub fn IRect.contains_pt(r: core.geom.IRect, px: i32, py: i32) -> bool {
+    px >= r.x && py >= r.y && px < r.right() && py < r.bottom()
+}
+
+pub fn IRect.translated(r: core.geom.IRect, dx: i32, dy: i32) -> core.geom.IRect {
+    core.geom.IRect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+}
+
+pub fn IRect.overlap_area(a: core.geom.IRect, b: core.geom.IRect) -> i64 {
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let ar = a.right()
+    let br = b.right()
+    let ab = a.bottom()
+    let bb = b.bottom()
+    let x1 = if ar < br { ar } else { br }
+    let y1 = if ab < bb { ab } else { bb }
+    if x1 > x0 && y1 > y0 {
+        (x1 - x0).to_i64() * (y1 - y0).to_i64()
+    } else {
+        0i64
+    }
+}
+
+pub fn IRect.intersect(a: core.geom.IRect, b: core.geom.IRect) -> Option<core.geom.IRect> {
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let ar = a.right()
+    let br = b.right()
+    let ab = a.bottom()
+    let bb = b.bottom()
+    let x1 = if ar < br { ar } else { br }
+    let y1 = if ab < bb { ab } else { bb }
+    if x1 <= x0 || y1 <= y0 {
+        .None
+    } else {
+        .Some(core.geom.IRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    }
+}
+
+pub fn IRect.union_rect(a: core.geom.IRect, b: core.geom.IRect) -> core.geom.IRect {
+    let x0 = if a.x < b.x { a.x } else { b.x }
+    let y0 = if a.y < b.y { a.y } else { b.y }
+    let ar = a.right()
+    let br = b.right()
+    let ab = a.bottom()
+    let bb = b.bottom()
+    let x1 = if ar > br { ar } else { br }
+    let y1 = if ab > bb { ab } else { bb }
+    core.geom.IRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+pub fn IRect.to_rect(r: core.geom.IRect) -> core.geom.Rect {
+    core.geom.Rect {
+        x: r.x.to_f32(),
+        y: r.y.to_f32(),
+        w: r.w.to_f32(),
+        h: r.h.to_f32(),
+    }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if hi <= lo { return lo }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn handle_rect(cx: f32, cy: f32, half: f32) -> core.geom.Rect {
+    core.geom.Rect {
+        x: cx - half,
+        y: cy - half,
+        w: half * 2.0,
+        h: half * 2.0,
+    }
+}
+
+/// Tests corners, then edge midpoints, then interior of `selection` (parity with Rust `geom::hit_test`).
+pub fn hit_test(selection: core.geom.Rect, pt: core.geom.Point, handle_size: f32) -> core.geom.SelectionHitKind {
+    let hs = if handle_size > 2.0 { handle_size } else { 2.0 }
+    let half = hs * 0.5
+    let r = selection.right()
+    let b = selection.bottom()
+    let mx = selection.x + selection.w * 0.5
+    let my = selection.y + selection.h * 0.5
+
+    if handle_rect(selection.x, selection.y, half).contains(pt) { return .TopLeft }
+    if handle_rect(r, selection.y, half).contains(pt) { return .TopRight }
+    if handle_rect(selection.x, b, half).contains(pt) { return .BottomLeft }
+    if handle_rect(r, b, half).contains(pt) { return .BottomRight }
+    if handle_rect(mx, selection.y, half).contains(pt) { return .Top }
+    if handle_rect(mx, b, half).contains(pt) { return .Bottom }
+    if handle_rect(selection.x, my, half).contains(pt) { return .Left }
+    if handle_rect(r, my, half).contains(pt) { return .Right }
+    if selection.contains(pt) { return .Inside }
+    .Outside
+}
+
+/// Moves `selection` by `(dx, dy)` while keeping it clamped inside `bounds`.
+pub fn move_rect(selection: core.geom.Rect, dx: f32, dy: f32, bounds: core.geom.Rect) -> core.geom.Rect {
+    let max_x = std.f32.max(bounds.x, bounds.x + bounds.w - selection.w)
+    let max_y = std.f32.max(bounds.y, bounds.y + bounds.h - selection.h)
+    core.geom.Rect {
+        x: clamp_f32(selection.x + dx, bounds.x, max_x),
+        y: clamp_f32(selection.y + dy, bounds.y, max_y),
+        w: selection.w,
+        h: selection.h,
+    }
+}
+
+/// Resizes `selection` according to which handle `hit` was grabbed, clamped to `bounds` and `min_size`.
+pub fn resize_rect(
+    selection: core.geom.Rect,
+    hit: core.geom.SelectionHitKind,
+    pointer: core.geom.Point,
+    bounds: core.geom.Rect,
+    min_size: f32,
+) -> core.geom.Rect {
+    let left = selection.x
+    let top = selection.y
+    let right = selection.right()
+    let bottom = selection.bottom()
+    let min_s = if min_size > 1.0 { min_size } else { 1.0 }
+
+    if hit is .Left | .TopLeft | .BottomLeft {
+        left = clamp_f32(pointer.x, bounds.x, right - min_s)
+    }
+    if hit is .Right | .TopRight | .BottomRight {
+        right = clamp_f32(pointer.x, left + min_s, bounds.right())
+    }
+    if hit is .Top | .TopLeft | .TopRight {
+        top = clamp_f32(pointer.y, bounds.y, bottom - min_s)
+    }
+    if hit is .Bottom | .BottomLeft | .BottomRight {
+        bottom = clamp_f32(pointer.y, top + min_s, bounds.bottom())
+    }
+    core.geom.Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    }
+}
+
+/// Maps a DIP/canvas rect into physical capture pixels. Drag selections include both endpoints (+1),
+/// matching Rust `geom::physical_source_rect`.
+pub fn physical_source_rect(
+    dip: core.geom.Rect,
+    from_drag: bool,
+    canvas_w: f32,
+    canvas_h: f32,
+    phys_w: i32,
+    phys_h: i32,
+) -> core.geom.IRect {
+    if phys_w <= 0i32 || phys_h <= 0i32 {
+        return core.geom.IRect {}
+    }
+    let cw = if canvas_w.to_f64() > 1.0 { canvas_w.to_f64() } else { 1.0 }
+    let ch = if canvas_h.to_f64() > 1.0 { canvas_h.to_f64() } else { 1.0 }
+    let ratio_x = phys_w.to_f64() / cw
+    let ratio_y = phys_h.to_f64() / ch
+
+    let x1 = std.f64.round(dip.x.to_f64() * ratio_x).to_i32()
+    let y1 = std.f64.round(dip.y.to_f64() * ratio_y).to_i32()
+    let x2 = std.f64.round((dip.x.to_f64() + dip.w.to_f64()) * ratio_x).to_i32()
+    let y2 = std.f64.round((dip.y.to_f64() + dip.h.to_f64()) * ratio_y).to_i32()
+
+    let x_min = if x1 < x2 { x1 } else { x2 }
+    let y_min = if y1 < y2 { y1 } else { y2 }
+    let x = if x_min > 0i32 { x_min } else { 0i32 }
+    let y = if y_min > 0i32 { y_min } else { 0i32 }
+
+    let extra = if from_drag { 1i32 } else { 0i32 }
+    let dx = if x2 >= x1 { x2 - x1 } else { x1 - x2 }
+    let dy = if y2 >= y1 { y2 - y1 } else { y1 - y2 }
+    let w_raw = dx + extra
+    let h_raw = dy + extra
+
+    let max_w = if phys_w > x { phys_w - x } else { 0i32 }
+    let max_h = if phys_h > y { phys_h - y } else { 0i32 }
+    let w = if w_raw < 0i32 { 0i32 } else if w_raw > max_w { max_w } else { w_raw }
+    let h = if h_raw < 0i32 { 0i32 } else if h_raw > max_h { max_h } else { h_raw }
+    core.geom.IRect { x, y, w, h }
+}
+
+test "rect empty, normalized, intersect, union, clamp" {
+    assert core.geom.Rect {}.is_empty()
+    let r = core.geom.Rect.new(10.0, 20.0, 100.0, 80.0)
+    assert !r.is_empty()
+    assert r.right() == 110.0 && r.bottom() == 100.0
+
+    let n = core.geom.Rect.normalized(50.0, 60.0, 10.0, 20.0)
+    assert n == core.geom.Rect.new(10.0, 20.0, 40.0, 40.0)
+
+    let b = core.geom.Rect.new(30.0, 40.0, 50.0, 50.0)
+    assert n.intersect(b) == .Some(core.geom.Rect.new(30.0, 40.0, 20.0, 20.0))
+    assert n.union_rect(b) == core.geom.Rect.new(10.0, 20.0, 70.0, 70.0)
+    assert core.geom.Rect.new(0.0, 0.0, 10.0, 10.0).intersect(core.geom.Rect.new(20.0, 0.0, 10.0, 10.0)).is_none()
+
+    let clamped = core.geom.Rect.new(-10.0, 5.0, 120.0, 120.0).clamp_to(core.geom.Rect.new(0.0, 0.0, 100.0, 100.0))
+    assert clamped == core.geom.Rect.new(0.0, 5.0, 100.0, 95.0)
+}
+
+test "hit corners, edges, inside, and outside" {
+    let r = core.geom.Rect.new(10.0, 20.0, 100.0, 80.0)
+    assert core.geom.hit_test(r, core.geom.Point.new(10.0, 20.0), 8.0) is .TopLeft
+    assert core.geom.hit_test(r, core.geom.Point.new(110.0, 20.0), 8.0) is .TopRight
+    assert core.geom.hit_test(r, core.geom.Point.new(10.0, 100.0), 8.0) is .BottomLeft
+    assert core.geom.hit_test(r, core.geom.Point.new(110.0, 100.0), 8.0) is .BottomRight
+    assert core.geom.hit_test(r, core.geom.Point.new(60.0, 20.0), 8.0) is .Top
+    assert core.geom.hit_test(r, core.geom.Point.new(60.0, 100.0), 8.0) is .Bottom
+    assert core.geom.hit_test(r, core.geom.Point.new(10.0, 60.0), 8.0) is .Left
+    assert core.geom.hit_test(r, core.geom.Point.new(110.0, 60.0), 8.0) is .Right
+    assert core.geom.hit_test(r, core.geom.Point.new(50.0, 50.0), 8.0) is .Inside
+    assert core.geom.hit_test(r, core.geom.Point.new(0.0, 0.0), 8.0) is .Outside
+}
+
+test "move clamps to bounds" {
+    let r = core.geom.Rect.new(10.0, 10.0, 20.0, 20.0)
+    let b = core.geom.Rect.new(0.0, 0.0, 100.0, 100.0)
+    let moved = core.geom.move_rect(r, 1000.0, -1000.0, b)
+    assert moved.x == 80.0 && moved.y == 0.0 && moved.w == 20.0 && moved.h == 20.0
+}
+
+test "resize respects min size and bounds" {
+    let r = core.geom.Rect.new(10.0, 10.0, 40.0, 40.0)
+    let b = core.geom.Rect.new(0.0, 0.0, 200.0, 200.0)
+    let out = core.geom.resize_rect(r, .Right, core.geom.Point.new(12.0, 30.0), b, 8.0)
+    assert std.f32.abs(out.w - 8.0) < 0.0001
+    assert std.f32.abs(out.x - 10.0) < 0.0001
+
+    let tl = core.geom.resize_rect(r, .TopLeft, core.geom.Point.new(-50.0, -50.0), b, 8.0)
+    assert tl == core.geom.Rect.new(0.0, 0.0, 50.0, 50.0)
+}
+
+test "drag physical rect includes endpoint and clamps" {
+    let dip = core.geom.Rect.new(0.0, 0.0, 10.0, 10.0)
+    assert core.geom.physical_source_rect(dip, true, 10.0, 10.0, 10i32, 10i32) == core.geom.IRect.new(0i32, 0i32, 10i32, 10i32)
+    let small = core.geom.Rect.new(2.0, 3.0, 4.0, 5.0)
+    assert core.geom.physical_source_rect(small, true, 100.0, 100.0, 200i32, 200i32) == core.geom.IRect.new(4i32, 6i32, 9i32, 11i32)
+    assert core.geom.physical_source_rect(small, false, 100.0, 100.0, 200i32, 200i32) == core.geom.IRect.new(4i32, 6i32, 8i32, 10i32)
+}
+
+test "irect overlap and union" {
+    let a = core.geom.IRect.from_ltrb(0i32, 0i32, 100i32, 100i32)
+    let b = core.geom.IRect.from_ltrb(50i32, 50i32, 150i32, 120i32)
+    assert a.overlap_area(b) == 2500i64
+    assert a.union_rect(b) == core.geom.IRect.from_ltrb(0i32, 0i32, 150i32, 120i32)
+    assert a.intersect(b) == .Some(core.geom.IRect.from_ltrb(50i32, 50i32, 100i32, 100i32))
+}

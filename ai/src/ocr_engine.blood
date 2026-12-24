@@ -1,0 +1,765 @@
+namespace ai.ocr_engine
+
+pub const IDLE_TIMEOUT_SECS: u64 = 60
+pub const IDLE_TIMEOUT_NS: u64 = 60_000_000_000
+
+pub const SMALL_LABEL: str = "PP-OCRv6 Small"
+pub const SMALL_DET: str = "PP-OCRv6_det_small.onnx"
+pub const SMALL_REC: str = "PP-OCRv6_rec_small.onnx"
+pub const SMALL_DICT: str = "ppocrv6_dict.txt"
+
+pub const TINY_LABEL: str = "PP-OCRv6 Tiny"
+pub const TINY_DET: str = "PP-OCRv6_det_tiny.onnx"
+pub const TINY_REC: str = "PP-OCRv6_rec_tiny.onnx"
+pub const TINY_DICT: str = "ppocrv6_tiny_dict.txt"
+
+pub struct ModelSet {
+    pub label: str
+    pub det: str
+    pub rec: str
+    pub dict: str
+    pub is_tiny: bool
+}
+
+pub fn small_model_set() -> ai.ocr_engine.ModelSet {
+    ai.ocr_engine.ModelSet {
+        label: ai.ocr_engine.SMALL_LABEL,
+        det: ai.ocr_engine.SMALL_DET,
+        rec: ai.ocr_engine.SMALL_REC,
+        dict: ai.ocr_engine.SMALL_DICT,
+        is_tiny: false,
+    }
+}
+
+pub fn tiny_model_set() -> ai.ocr_engine.ModelSet {
+    ai.ocr_engine.ModelSet {
+        label: ai.ocr_engine.TINY_LABEL,
+        det: ai.ocr_engine.TINY_DET,
+        rec: ai.ocr_engine.TINY_REC,
+        dict: ai.ocr_engine.TINY_DICT,
+        is_tiny: true,
+    }
+}
+
+priv fn join_win_path(dir: str, file: str) -> str {
+    let n = dir.len()
+    if n == 0u64 { return file.clone() }
+    let last = dir.byte(n - 1u64)
+    if last == 92u8 || last == 47u8 {
+        return "$dir$file"
+    }
+    "$dir\\$file"
+}
+
+priv fn file_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) ?? false
+}
+
+pub fn ModelSet.missing_file(m: ai.ocr_engine.ModelSet, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let p_det = join_win_path(dir, m.det)
+    if !file_exists(p_det) { return .Some(p_det) }
+    let p_rec = join_win_path(dir, m.rec)
+    if !file_exists(p_rec) { return .Some(p_rec) }
+    let p_dict = join_win_path(dir, m.dict)
+    if !file_exists(p_dict) { return .Some(p_dict) }
+    .None
+}
+
+/// Fast mode only holds when Tiny files exist in `dir`; otherwise falls back to Small.
+pub fn pick_models(fast: bool, dir: str) -> ai.ocr_engine.ModelSet needs { std.sys.Fs } {
+    let tiny = ai.ocr_engine.tiny_model_set()
+    if fast && tiny.missing_file(dir).is_none() {
+        return tiny
+    }
+    ai.ocr_engine.small_model_set()
+}
+
+/// Resolves the models directory: configured `models_dir` -> `ZSHOT_MODELS` env -> `<exe_dir>\models\v6` -> relative `models\v6`.
+pub fn resolve_models_dir_with_exe(configured: Option<str>, exe_dir: str) -> Option<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    if configured is .Some(dir) {
+        let t = dir.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if std.sys.Env.var("ZSHOT_MODELS") is .Some(env_dir) {
+        let t = env_dir.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if !exe_dir.trim().is_empty() {
+        let shipped = join_win_path(exe_dir.trim(), "models\\v6")
+        if file_exists(join_win_path(shipped, ai.ocr_engine.SMALL_DET)) {
+            return .Some(shipped)
+        }
+    }
+    if file_exists("models\\v6\\PP-OCRv6_det_small.onnx") {
+        return .Some("models\\v6")
+    }
+    if file_exists("..\\models\\v6\\PP-OCRv6_det_small.onnx") {
+        return .Some("..\\models\\v6")
+    }
+    .None
+}
+
+/// Resolves the models directory using the current executable directory automatically.
+pub fn resolve_models_dir(configured: Option<str>) -> Option<str> needs {
+    native_ai.ort.OrtSys,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let exe = native_ai.ort.get_exe_dir()
+    ai.ocr_engine.resolve_models_dir_with_exe(configured, exe)
+}
+
+/// Reports the active engine label for Settings UI (`None` if model files are missing).
+pub fn active_engine(fast: bool, models_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let models = ai.ocr_engine.pick_models(fast, models_dir)
+    if models.missing_file(models_dir).is_none() {
+        .Some(models.label)
+    } else {
+        .None
+    }
+}
+
+pub struct OcrEngine {
+    pub ort_ctx: u64 = 0
+    pub fast_mode: bool = false
+    pub last_used_ns: u64 = 0
+    pub det_session: u64 = 0
+    pub rec_session: u64 = 0
+    pub loaded_tiny: bool = false
+    pub loaded_models_dir: str = ""
+    pub dll_dir: str = ""
+    pub intra_op_threads: u32 = 0
+    pub dict: ai.ocr_prepost.CharDict = ai.ocr_prepost.CharDict { entries: [] }
+    det_out_buf: Vec<f32> = []
+    rec_idx_buf: Vec<u32> = []
+    rec_prob_buf: Vec<f32> = []
+}
+
+pub fn OcrEngine.new(fast_mode: bool) -> ai.ocr_engine.OcrEngine {
+    ai.ocr_engine.OcrEngine { fast_mode }
+}
+
+pub fn OcrEngine.with_dll_dir(fast_mode: bool, dll_dir: str, intra_op_threads: u32) -> ai.ocr_engine.OcrEngine {
+    ai.ocr_engine.OcrEngine {
+        fast_mode,
+        dll_dir: dll_dir.clone(),
+        intra_op_threads,
+    }
+}
+
+pub fn OcrEngine.is_loaded(e: ai.ocr_engine.OcrEngine) -> bool {
+    e.ort_ctx != 0u64 && e.det_session != 0u64 && e.rec_session != 0u64
+}
+
+/// Releases ONNX sessions and ORT arena memory cleanly (called on 60s idle auto-unload or mode switch).
+pub fn OcrEngine.unload(mut e: ai.ocr_engine.OcrEngine) needs { native_ai.ort.OrtSys } {
+    if e.det_session != 0u64 {
+        native_ai.ort.OrtSys.session_destroy(e.det_session)
+        e.det_session = 0u64
+    }
+    if e.rec_session != 0u64 {
+        native_ai.ort.OrtSys.session_destroy(e.rec_session)
+        e.rec_session = 0u64
+    }
+    if e.ort_ctx != 0u64 {
+        native_ai.ort.OrtSys.shutdown(e.ort_ctx)
+        e.ort_ctx = 0u64
+    }
+    e.dict = ai.ocr_prepost.CharDict { entries: [] }
+    e.loaded_models_dir = ""
+    e.det_out_buf = []
+    e.rec_idx_buf = []
+    e.rec_prob_buf = []
+}
+
+/// Checks if the engine has been idle for >= 60s and unloads sessions if so. Returns true if unloaded.
+pub fn OcrEngine.maybe_unload_idle(mut e: ai.ocr_engine.OcrEngine) -> bool needs {
+    native_ai.ort.OrtSys,
+    std.sys.Clock,
+} {
+    if !e.is_loaded() {
+        return false
+    }
+    let now = std.sys.Clock.now()
+    if now >= e.last_used_ns && (now - e.last_used_ns) >= ai.ocr_engine.IDLE_TIMEOUT_NS {
+        e.unload()
+        return true
+    }
+    false
+}
+
+/// Ensures ORT context and the selected Small/Tiny det+rec sessions are loaded.
+pub fn OcrEngine.ensure_loaded(
+    mut e: ai.ocr_engine.OcrEngine,
+    models_dir: str,
+    fast_mode: bool,
+) needs {
+    native_ai.ort.OrtSys,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { core.error.ZshotError } {
+    let models = ai.ocr_engine.pick_models(fast_mode, models_dir)
+    if models.missing_file(models_dir) is .Some(missing) {
+        fail core.error.ZshotError.new("OCR model missing: $missing")
+    }
+
+    if e.is_loaded() && e.loaded_tiny == models.is_tiny && e.loaded_models_dir == models_dir {
+        e.fast_mode = fast_mode
+        return
+    }
+
+    // Mode or models_dir changed (or first load): drop old sessions first.
+    e.unload()
+
+    let ctx = native_ai.ort.OrtSys.init(e.dll_dir)
+    if ctx == 0u64 || native_ai.ort.OrtSys.is_available(ctx) == 0i32 {
+        if ctx != 0u64 {
+            native_ai.ort.OrtSys.shutdown(ctx)
+        }
+        fail core.error.ZshotError.new("ONNX Runtime (onnxruntime.dll) unavailable")
+    }
+
+    let det_path = join_win_path(models_dir, models.det)
+    let rec_path = join_win_path(models_dir, models.rec)
+    let dict_path = join_win_path(models_dir, models.dict)
+
+    let det_sess = native_ai.ort.OrtSys.session_create(ctx, det_path, e.intra_op_threads)
+    if det_sess == 0u64 {
+        let err = native_ai.ort.get_last_error(ctx)
+        native_ai.ort.OrtSys.shutdown(ctx)
+        fail core.error.ZshotError.new("OCR det init failed: $err")
+    }
+
+    let rec_sess = native_ai.ort.OrtSys.session_create(ctx, rec_path, e.intra_op_threads)
+    if rec_sess == 0u64 {
+        let err = native_ai.ort.get_last_error(ctx)
+        native_ai.ort.OrtSys.session_destroy(det_sess)
+        native_ai.ort.OrtSys.shutdown(ctx)
+        fail core.error.ZshotError.new("OCR rec init failed: $err")
+    }
+
+    let dict_text = try {
+        std.sys.Fs.read_text(dict_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            native_ai.ort.OrtSys.session_destroy(rec_sess)
+            native_ai.ort.OrtSys.session_destroy(det_sess)
+            native_ai.ort.OrtSys.shutdown(ctx)
+            fail core.error.ZshotError.new("OCR dict read failed: $dict_path")
+        }
+        std.Malformed { .. } => {
+            native_ai.ort.OrtSys.session_destroy(rec_sess)
+            native_ai.ort.OrtSys.session_destroy(det_sess)
+            native_ai.ort.OrtSys.shutdown(ctx)
+            fail core.error.ZshotError.new("OCR dict invalid UTF-8: $dict_path")
+        }
+    }
+
+    e.ort_ctx = ctx
+    e.det_session = det_sess
+    e.rec_session = rec_sess
+    e.dict = ai.ocr_prepost.CharDict.from_text(dict_text)
+    e.loaded_tiny = models.is_tiny
+    e.loaded_models_dir = models_dir.clone()
+    e.fast_mode = fast_mode
+    e.last_used_ns = std.sys.Clock.now()
+}
+
+priv fn ensure_f32_len(mut buf: Vec<f32>, need: u64) {
+    if buf.len() >= need {
+        return
+    }
+    let add = need - buf.len()
+    for _ in 0u64..add {
+        buf.push(0.0f32)
+    }
+}
+
+priv fn ensure_u32_len(mut buf: Vec<u32>, need: u64) {
+    if buf.len() >= need {
+        return
+    }
+    let add = need - buf.len()
+    for _ in 0u64..add {
+        buf.push(0u32)
+    }
+}
+
+@derive(Copy)
+priv struct AspectIndex {
+    idx: u64
+    ratio: f32
+}
+
+priv fn cmp_aspect(a: AspectIndex, b: AspectIndex) -> Ordering {
+    if a.ratio < b.ratio { return .Less }
+    if a.ratio > b.ratio { return .Greater }
+    if a.idx < b.idx { return .Less }
+    if a.idx > b.idx { return .Greater }
+    .Equal
+}
+
+/// Runs full end-to-end PP-OCRv6 detection + batched recognition + reading-order layout on a BGRA8 image.
+pub fn OcrEngine.recognize_bgra(
+    mut e: ai.ocr_engine.OcrEngine,
+    bgra: [u8],
+    w: u32,
+    h: u32,
+    stride: u32,
+    models_dir: str,
+    fast_mode: bool,
+) -> str needs {
+    native_ai.ort.OrtSys,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { core.error.ZshotError } {
+    if w == 0u32 || h == 0u32 {
+        fail core.error.ZshotError.new("OCR input bitmap is invalid")
+    }
+    let need_bytes = (h - 1u32).to_u64() * stride.to_u64() + w.to_u64() * 4u64
+    if bgra.len() < need_bytes {
+        fail core.error.ZshotError.new("OCR input bitmap is invalid")
+    }
+
+    e.ensure_loaded(models_dir, fast_mode)?
+
+    // 1. Detection preprocess + inference.
+    let det_in = ai.ocr_prepost.prepare_det_input(bgra, w, h, stride, ai.ocr_prepost.DET_LIMIT_SIDE_LEN)
+    let det_in_shape = native_ai.ort.TensorShape {
+        d0: 1i64,
+        d1: 3i64,
+        d2: det_in.det_h.to_i64(),
+        d3: det_in.det_w.to_i64(),
+        rank: 4u32,
+    }
+
+    let det_need = det_in.det_w.to_u64() * det_in.det_h.to_u64()
+    ensure_f32_len(mut e.det_out_buf, det_need)
+
+    let det_out_shape = native_ai.ort.TensorShape {}
+    let det_n = native_ai.ort.OrtSys.run_f32(
+        e.ort_ctx,
+        e.det_session,
+        "",
+        det_in.tensor,
+        det_in_shape,
+        "",
+        mut e.det_out_buf,
+        mut det_out_shape,
+    )
+    if det_n < -1i64 {
+        let req = (0i64 - det_n).to_u64()
+        ensure_f32_len(mut e.det_out_buf, req)
+        det_n = native_ai.ort.OrtSys.run_f32(
+            e.ort_ctx,
+            e.det_session,
+            "",
+            det_in.tensor,
+            det_in_shape,
+            "",
+            mut e.det_out_buf,
+            mut det_out_shape,
+        )
+    }
+    if det_n < 0i64 {
+        let err = native_ai.ort.get_last_error(e.ort_ctx)
+        fail core.error.ZshotError.new("OCR det inference failed: $err")
+    }
+
+    let map_h = if det_out_shape.rank >= 4u32 && det_out_shape.d2 > 0i64 {
+        det_out_shape.d2.to_u32()
+    } else {
+        det_in.det_h
+    }
+    let map_w = if det_out_shape.rank >= 4u32 && det_out_shape.d3 > 0i64 {
+        det_out_shape.d3.to_u32()
+    } else {
+        det_in.det_w
+    }
+
+    // 2. DBNet post-processing -> detected boxes.
+    let boxes = ai.ocr_prepost.db_postprocess(
+        e.det_out_buf,
+        map_w,
+        map_h,
+        det_in.eff_w,
+        det_in.eff_h,
+        w,
+        h,
+        ai.ocr_prepost.DET_SCORE_THRESH,
+        ai.ocr_prepost.DET_BOX_THRESH,
+        ai.ocr_prepost.DET_UNCLIP_RATIO,
+        ai.ocr_prepost.DET_MAX_CANDIDATES,
+    )
+
+    if boxes.len() == 0u64 {
+        e.last_used_ns = std.sys.Clock.now()
+        return ""
+    }
+
+    // 3. Aspect-ratio sort and batched SVTR/CTC recognition (batch 16 for Tiny, 4 for Small).
+    let n_boxes = boxes.len()
+    let order: Vec<AspectIndex> = Vec.with_capacity(n_boxes)
+    for i in 0u64..n_boxes {
+        let (ow, oh, _) = ai.ocr_prepost.box_oriented_dims(boxes[i])
+        order.push(AspectIndex { idx: i, ratio: ow / oh })
+    }
+    order.sort_by { a, b => cmp_aspect(a, b) }
+
+    let recognized: Vec<str> = Vec.with_capacity(n_boxes)
+    for _ in 0u64..n_boxes {
+        recognized.push("")
+    }
+
+    let batch_size: u64 = if e.loaded_tiny { 16u64 } else { 4u64 }
+    let pos: u64 = 0
+
+    while pos < n_boxes {
+        let end = pos + batch_size
+        if end > n_boxes { end = n_boxes }
+        let chunk_idx: Vec<u64> = Vec.with_capacity(end - pos)
+        for k in pos..end {
+            chunk_idx.push(order[k].idx)
+        }
+
+        let rec_in = ai.ocr_prepost.prepare_rec_batch(bgra, w, h, stride, boxes, chunk_idx)
+        let rec_in_shape = native_ai.ort.TensorShape {
+            d0: rec_in.batch_size.to_i64(),
+            d1: 3i64,
+            d2: rec_in.height.to_i64(),
+            d3: rec_in.width.to_i64(),
+            rank: 4u32,
+        }
+
+        // Only allocate compact per-timestep argmax slots (tiny ~16 KB instead of ~150 MB logits!).
+        let seq_est = (rec_in.width.to_u64() / 4u64) + 32u64
+        let out_est = rec_in.batch_size.to_u64() * seq_est
+        ensure_u32_len(mut e.rec_idx_buf, out_est)
+        ensure_f32_len(mut e.rec_prob_buf, out_est)
+
+        let rec_out_shape = native_ai.ort.TensorShape {}
+        let rec_n = native_ai.ort.OrtSys.run_f32_argmax(
+            e.ort_ctx,
+            e.rec_session,
+            "",
+            rec_in.tensor,
+            rec_in_shape,
+            "",
+            mut e.rec_idx_buf,
+            mut e.rec_prob_buf,
+            mut rec_out_shape,
+        )
+        if rec_n < -1i64 {
+            let req = (0i64 - rec_n).to_u64()
+            ensure_u32_len(mut e.rec_idx_buf, req)
+            ensure_f32_len(mut e.rec_prob_buf, req)
+            rec_n = native_ai.ort.OrtSys.run_f32_argmax(
+                e.ort_ctx,
+                e.rec_session,
+                "",
+                rec_in.tensor,
+                rec_in_shape,
+                "",
+                mut e.rec_idx_buf,
+                mut e.rec_prob_buf,
+                mut rec_out_shape,
+            )
+        }
+        if rec_n < 0i64 {
+            let err = native_ai.ort.get_last_error(e.ort_ctx)
+            fail core.error.ZshotError.new("OCR rec inference failed: $err")
+        }
+
+        let out_b = rec_out_shape.d0.to_u64()
+        let out_t = rec_out_shape.d1.to_u64()
+        let decoded = ai.ocr_prepost.ctc_decode_argmax_batch(e.rec_idx_buf, e.rec_prob_buf, out_b, out_t, e.dict)
+
+        for ci in 0u64..chunk_idx.len() {
+            if ci < decoded.len() {
+                recognized[chunk_idx[ci]] = decoded[ci].text.clone()
+            }
+        }
+        pos = end
+    }
+
+    // 4. Assemble reading-order blocks.
+    let blocks: Vec<ai.reading_order.Block> = Vec.with_capacity(n_boxes)
+    for i in 0u64..n_boxes {
+        let b = boxes[i]
+        let txt = recognized[i]
+        if !txt.trim().is_empty() {
+            blocks.push(ai.reading_order.Block {
+                text: txt.clone(),
+                poly: [
+                    ai.reading_order.Point2 { x: b.p0.x.to_f64(), y: b.p0.y.to_f64() },
+                    ai.reading_order.Point2 { x: b.p1.x.to_f64(), y: b.p1.y.to_f64() },
+                    ai.reading_order.Point2 { x: b.p2.x.to_f64(), y: b.p2.y.to_f64() },
+                    ai.reading_order.Point2 { x: b.p3.x.to_f64(), y: b.p3.y.to_f64() },
+                ],
+            })
+        }
+    }
+
+    e.last_used_ns = std.sys.Clock.now()
+    ai.reading_order.to_plain_text_blocks(blocks)
+}
+
+// --- Test-only helpers (priv fn so `blood lint` passes cleanly) ---
+
+/// Minimal 5x7 crisp bitmap glyph rows for self-contained OCR recognition tests.
+priv fn glyph_rows_5x7(ch: u8) -> [u8; 7] {
+    match ch {
+        65u8 => [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] // A
+        66u8 => [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8] // B
+        67u8 => [14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8] // C
+        68u8 => [30u8, 17u8, 17u8, 17u8, 17u8, 17u8, 30u8] // D
+        69u8 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8] // E
+        70u8 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8] // F
+        72u8 => [17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] // H
+        73u8 => [14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8]      // I
+        76u8 => [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8] // L
+        79u8 => [14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] // O
+        82u8 => [30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8] // R
+        83u8 => [15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8]   // S
+        84u8 => [31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8]       // T
+        87u8 => [17u8, 17u8, 17u8, 21u8, 21u8, 27u8, 17u8] // W
+        90u8 => [31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8]     // Z
+        48u8 => [14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8] // 0
+        49u8 => [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8]      // 1
+        50u8 => [14u8, 17u8, 1u8, 6u8, 8u8, 16u8, 31u8]    // 2
+        51u8 => [30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8]     // 3
+        52u8 => [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8]     // 4
+        53u8 => [31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8]   // 5
+        54u8 => [14u8, 16u8, 30u8, 17u8, 17u8, 17u8, 14u8] // 6
+        _ => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    }
+}
+
+@overflow(wrap)
+priv fn render_text_line_bgra(mut bgra: Vec<u8>, w: u32, h: u32, x0: u32, y0: u32, scale: u32, text: str) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let sc = scale.to_u64()
+    for ci in 0u64..text.len() {
+        let rows = glyph_rows_5x7(text.byte(ci))
+        let gx = x0.to_u64() + ci * (6u64 * sc)
+        for ry in 0u64..7u64 {
+            let bits = rows[ry]
+            for rx in 0u64..5u64 {
+                let mask = 16u8 >> rx.to_u8()
+                if (bits & mask) != 0u8 {
+                    for sy in 0u64..sc {
+                        let py = y0.to_u64() + ry * sc + sy
+                        if py >= hu { continue }
+                        for sx in 0u64..sc {
+                            let px = gx + rx * sc + sx
+                            if px >= wu { continue }
+                            let off = (py * wu + px) * 4u64
+                            bgra[off] = 20u8
+                            bgra[off + 1u64] = 20u8
+                            bgra[off + 2u64] = 20u8
+                            bgra[off + 3u64] = 255u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Loads a 32-bit or 24-bit uncompressed Windows BMP file into tight top-down BGRA8.
+@overflow(wrap)
+priv fn load_bmp_bgra(path: str) -> Option<(Vec<u8>, u32, u32)> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if raw.len() < 54u64 { return .None }
+    if raw[0u64] != 66u8 || raw[1u64] != 77u8 { return .None } // "BM"
+
+    let data_off = raw[10u64].to_u64()
+        + (raw[11u64].to_u64() << 8u64)
+        + (raw[12u64].to_u64() << 16u64)
+        + (raw[13u64].to_u64() << 24u64)
+    let w_u = raw[18u64].to_u32()
+        + (raw[19u64].to_u32() << 8u32)
+        + (raw[20u64].to_u32() << 16u32)
+        + (raw[21u64].to_u32() << 24u32)
+    let h_raw = raw[22u64].to_i32()
+        + (raw[23u64].to_i32() << 8i32)
+        + (raw[24u64].to_i32() << 16i32)
+        + (raw[25u64].to_i32() << 24i32)
+    let bpp = raw[28u64].to_u32() + (raw[29u64].to_u32() << 8u32)
+
+    let top_down = h_raw < 0i32
+    let h_u = if top_down { (0i32 - h_raw).to_u32() } else { h_raw.to_u32() }
+    if w_u == 0u32 || h_u == 0u32 || (bpp != 24u32 && bpp != 32u32) { return .None }
+
+    let bytes_per_px = (bpp / 8u32).to_u64()
+    let src_stride = ((w_u.to_u64() * bytes_per_px + 3u64) / 4u64) * 4u64
+    let dst_len = w_u.to_u64() * h_u.to_u64() * 4u64
+    let out: Vec<u8> = Vec.with_capacity(dst_len)
+    for _ in 0u64..dst_len { out.push(255u8) }
+
+    for y in 0u64..h_u.to_u64() {
+        let src_y = if top_down { y } else { h_u.to_u64() - 1u64 - y }
+        let srow = data_off + src_y * src_stride
+        let drow = y * w_u.to_u64() * 4u64
+        for x in 0u64..w_u.to_u64() {
+            let sp = srow + x * bytes_per_px
+            let dp = drow + x * 4u64
+            if sp + bytes_per_px <= raw.len() {
+                out[dp] = raw[sp]
+                out[dp + 1u64] = raw[sp + 1u64]
+                out[dp + 2u64] = raw[sp + 2u64]
+                out[dp + 3u64] = if bytes_per_px == 4u64 { raw[sp + 3u64] } else { 255u8 }
+            }
+        }
+    }
+    .Some((move out, w_u, h_u))
+}
+
+test "ocr engine initial state and model selection" {
+    let e = ai.ocr_engine.OcrEngine.new(false)
+    assert !e.is_loaded()
+
+    provide { std.sys.Host } {
+        let repo = "models\\v6"
+        let m_tiny = ai.ocr_engine.pick_models(true, repo)
+        assert m_tiny.is_tiny
+        assert m_tiny.label == ai.ocr_engine.TINY_LABEL
+
+        let m_small = ai.ocr_engine.pick_models(false, repo)
+        assert !m_small.is_tiny
+        assert m_small.label == ai.ocr_engine.SMALL_LABEL
+
+        // Missing directory falls back to Small model set.
+        let m_fb = ai.ocr_engine.pick_models(true, "D:\\no_such_models_dir")
+        assert !m_fb.is_tiny
+        assert ai.ocr_engine.active_engine(true, repo) == .Some("PP-OCRv6 Tiny")
+        assert ai.ocr_engine.active_engine(false, repo) == .Some("PP-OCRv6 Small")
+        assert ai.ocr_engine.active_engine(false, "D:\\no_such_models_dir").is_none()
+    }
+}
+
+test "ocr engine rejects invalid bitmaps" {
+    provide { std.sys.Host, native_ai.ort.OrtSys } {
+        let e = ai.ocr_engine.OcrEngine.new(true)
+        let short_buf: [u8; 4] = [0u8; 4]
+        let got_err = try {
+            let _ = e.recognize_bgra(short_buf, 2u32, 2u32, 8u32, "models\\v6", true)?
+            false
+        } catch {
+            core.error.ZshotError { .. } => true
+        }
+        assert got_err
+    }
+}
+
+test "ocr engine 60s idle auto-unload" {
+    provide { std.sys.Host, native_ai.ort.OrtSys } {
+        provide { std.sys.Clock.Test } {
+            let e = ai.ocr_engine.OcrEngine.with_dll_dir(true, "dist", 4u32)
+            let ok = try {
+                e.ensure_loaded("models\\v6", true)?
+                true
+            } catch {
+                core.error.ZshotError { .. } => false
+            }
+            assert ok
+            assert e.is_loaded()
+
+            // After 59s, sessions must remain loaded.
+            std.sys.Clock.Test.advance(std.time.seconds(59i64))
+            assert !e.maybe_unload_idle()
+            assert e.is_loaded()
+
+            // After 1 more second (60s total), sessions auto-unload cleanly.
+            std.sys.Clock.Test.advance(std.time.seconds(1i64))
+            assert e.maybe_unload_idle()
+            assert !e.is_loaded()
+        }
+    }
+}
+
+test "ocr end-to-end PP-OCRv6 Tiny and Small recognition + benchmark" {
+    provide { std.sys.Host, native_ai.ort.OrtSys } {
+        let models_dir = "models\\v6"
+        let dll_dir = "dist"
+
+        // 1. Self-contained crisp synthetic text image (640x240 BGRA white background).
+        let w: u32 = 640
+        let h: u32 = 240
+        let bgra: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+        for _ in 0u64..(w.to_u64() * h.to_u64() * 4u64) {
+            bgra.push(255u8)
+        }
+        render_text_line_bgra(mut bgra, w, h, 40u32, 40u32, 5u32, "FAST AI 2026")
+        render_text_line_bgra(mut bgra, w, h, 40u32, 130u32, 5u32, "TEST 12345")
+
+        // Run Tiny (cold + warm).
+        let eng_tiny = ai.ocr_engine.OcrEngine.with_dll_dir(true, dll_dir, 0u32)
+        let t0 = std.sys.Clock.now()
+        let txt_tiny = eng_tiny.recognize_bgra(bgra, w, h, w * 4u32, models_dir, true)?
+        let t1 = std.sys.Clock.now()
+        let txt_tiny_warm = eng_tiny.recognize_bgra(bgra, w, h, w * 4u32, models_dir, true)?
+        let t2 = std.sys.Clock.now()
+        let tiny_cold_ms = (t1 - t0) / 1_000_000u64
+        let tiny_warm_ms = (t2 - t1) / 1_000_000u64
+        let _ = std.sys.Stdio.eprintln("[OCR BENCH Synth 640x240] Tiny cold=${tiny_cold_ms}ms warm=${tiny_warm_ms}ms text='$txt_tiny'")
+        assert txt_tiny.contains("FAST")
+        assert txt_tiny.contains("2026")
+        assert txt_tiny.contains("TEST")
+        assert txt_tiny.contains("12345")
+        assert txt_tiny_warm == txt_tiny
+        eng_tiny.unload()
+
+        // Run Small (cold + warm).
+        let eng_small = ai.ocr_engine.OcrEngine.with_dll_dir(false, dll_dir, 0u32)
+        let s0 = std.sys.Clock.now()
+        let txt_small = eng_small.recognize_bgra(bgra, w, h, w * 4u32, models_dir, false)?
+        let s1 = std.sys.Clock.now()
+        let txt_small_warm = eng_small.recognize_bgra(bgra, w, h, w * 4u32, models_dir, false)?
+        let s2 = std.sys.Clock.now()
+        let small_cold_ms = (s1 - s0) / 1_000_000u64
+        let small_warm_ms = (s2 - s1) / 1_000_000u64
+        let _ = std.sys.Stdio.eprintln("[OCR BENCH Synth 640x240] Small cold=${small_cold_ms}ms warm=${small_warm_ms}ms text='$txt_small'")
+        assert txt_small.contains("FAST")
+        assert txt_small.contains("2026")
+        assert txt_small.contains("TEST")
+        assert txt_small.contains("12345")
+        assert txt_small_warm == txt_small
+        eng_small.unload()
+
+        // 2. If real 1200x600 CJK+EN DirectWrite benchmark BMP exists in dist/, run full benchmark!
+        if load_bmp_bgra("dist\\ocr_bench_1200x600.bmp") is .Some((b_img, bw, bh)) {
+            let bt = ai.ocr_engine.OcrEngine.with_dll_dir(true, dll_dir, 0u32)
+            let b0 = std.sys.Clock.now()
+            let r_tiny = bt.recognize_bgra(b_img, bw, bh, bw * 4u32, models_dir, true)?
+            let b1 = std.sys.Clock.now()
+            let r_tiny_warm = bt.recognize_bgra(b_img, bw, bh, bw * 4u32, models_dir, true)?
+            let b2 = std.sys.Clock.now()
+            let _ = std.sys.Stdio.eprintln("[OCR BENCH 1200x600 CJK+EN] Tiny cold=${(b1 - b0) / 1_000_000u64}ms warm=${(b2 - b1) / 1_000_000u64}ms len=${r_tiny.len()}")
+            assert r_tiny.contains("Zshot")
+            assert r_tiny.contains("本地文字识别测试")
+            assert r_tiny_warm == r_tiny
+            bt.unload()
+
+            let bs = ai.ocr_engine.OcrEngine.with_dll_dir(false, dll_dir, 0u32)
+            let c0 = std.sys.Clock.now()
+            let r_small = bs.recognize_bgra(b_img, bw, bh, bw * 4u32, models_dir, false)?
+            let c1 = std.sys.Clock.now()
+            let r_small_warm = bs.recognize_bgra(b_img, bw, bh, bw * 4u32, models_dir, false)?
+            let c2 = std.sys.Clock.now()
+            let _ = std.sys.Stdio.eprintln("[OCR BENCH 1200x600 CJK+EN] Small cold=${(c1 - c0) / 1_000_000u64}ms warm=${(c2 - c1) / 1_000_000u64}ms len=${r_small.len()}")
+            assert r_small.contains("Zshot")
+            assert r_small.contains("本地文字识别测试")
+            assert r_small_warm == r_small
+            bs.unload()
+        }
+    }
+}

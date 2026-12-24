@@ -1,0 +1,11 @@
+Workspace {
+    members: [
+        "core",
+        "editor",
+        "native_sys",
+        "native_render",
+        "native_ai",
+        "ai",
+        "app",
+    ]
+}

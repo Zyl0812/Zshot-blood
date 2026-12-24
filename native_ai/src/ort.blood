@@ -1,0 +1,188 @@
+namespace native_ai.ort
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct TensorShape {
+    pub d0: i64 = 0
+    pub d1: i64 = 0
+    pub d2: i64 = 0
+    pub d3: i64 = 0
+    pub rank: u32 = 0
+    pub pad: u32 = 0
+}
+
+pub extern service OrtSys {
+    fn init(dll_dir_utf8: [u8]) -> u64 = "zshot_ort_init"
+    fn shutdown(ort_ctx: u64) = "zshot_ort_shutdown"
+    fn is_available(ort_ctx: u64) -> i32 = "zshot_ort_is_available"
+
+    fn session_create(ort_ctx: u64, model_path_utf8: [u8], intra_op_threads: u32) -> u64 = "zshot_ort_session_create"
+    fn session_destroy(session: u64) = "zshot_ort_session_destroy"
+
+    fn session_names(
+        session: u64,
+        mut in_name_out: [u8],
+        mut in_len_out: u64,
+        mut out_name_out: [u8],
+        mut out_len_out: u64,
+    ) -> i32 = "zshot_ort_session_names"
+
+    fn run_f32(
+        ort_ctx: u64,
+        session: u64,
+        input_name_utf8: [u8],
+        in_data: [f32],
+        in_shape: native_ai.ort.TensorShape,
+        output_name_utf8: [u8],
+        mut out_data: [f32],
+        mut out_shape: native_ai.ort.TensorShape,
+    ) -> i64 = "zshot_ort_run_f32"
+
+    fn run_f32_argmax(
+        ort_ctx: u64,
+        session: u64,
+        input_name_utf8: [u8],
+        in_data: [f32],
+        in_shape: native_ai.ort.TensorShape,
+        output_name_utf8: [u8],
+        @ptr mut out_indices: [u32],
+        mut out_probs: [f32],
+        mut out_shape: native_ai.ort.TensorShape,
+    ) -> i64 = "zshot_ort_run_f32_argmax"
+
+    fn last_error(ort_ctx: u64, mut out: [u8]) -> u64 = "zshot_ort_last_error"
+    fn version(ort_ctx: u64, mut out: [u8]) -> u64 = "zshot_ort_version"
+    fn dll_path(ort_ctx: u64, mut out: [u8]) -> u64 = "zshot_ort_dll_path"
+    fn exe_dir(mut out: [u8]) -> u64 = "zshot_ort_exe_dir"
+}
+
+pub fn get_last_error(ort_ctx: u64) -> str needs { native_ai.ort.OrtSys } {
+    if ort_ctx == 0u64 { return "" }
+    let buf: [u8; 512] = [0u8; 512]
+    let n = native_ai.ort.OrtSys.last_error(ort_ctx, mut buf)
+    if n == 0u64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}
+
+pub fn get_version(ort_ctx: u64) -> str needs { native_ai.ort.OrtSys } {
+    if ort_ctx == 0u64 { return "" }
+    let buf: [u8; 64] = [0u8; 64]
+    let n = native_ai.ort.OrtSys.version(ort_ctx, mut buf)
+    if n == 0u64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}
+
+pub fn get_dll_path(ort_ctx: u64) -> str needs { native_ai.ort.OrtSys } {
+    if ort_ctx == 0u64 { return "" }
+    let buf: [u8; 512] = [0u8; 512]
+    let n = native_ai.ort.OrtSys.dll_path(ort_ctx, mut buf)
+    if n == 0u64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}
+
+pub fn get_exe_dir() -> str needs { native_ai.ort.OrtSys } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n = native_ai.ort.OrtSys.exe_dir(mut buf)
+    if n == 0u64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}
+
+test "ort graceful unavailable on missing explicit dll" {
+    provide { native_ai.ort.OrtSys } {
+        let ctx = native_ai.ort.OrtSys.init("D:\\no_such_zshot_dir\\onnxruntime.dll")
+        assert ctx == 0u64
+        assert native_ai.ort.OrtSys.is_available(ctx) == 0i32
+        native_ai.ort.OrtSys.shutdown(ctx)
+    }
+}
+
+test "ort dynamic load and inspect PP-OCRv6 model" {
+    provide { native_ai.ort.OrtSys } {
+        let ctx = native_ai.ort.OrtSys.init("dist")
+        assert ctx != 0u64
+        assert native_ai.ort.OrtSys.is_available(ctx) == 1i32
+        let ver = native_ai.ort.get_version(ctx)
+        assert ver.len() > 0u64
+        let dll = native_ai.ort.get_dll_path(ctx)
+        assert dll.contains("onnxruntime.dll")
+
+        // Create session on PP-OCRv6 Tiny detection model and run dummy 1x3x64x64 inference.
+        let sess = native_ai.ort.OrtSys.session_create(
+            ctx,
+            "models\\v6\\PP-OCRv6_det_tiny.onnx",
+            4u32,
+        )
+        assert sess != 0u64
+
+        let in_buf: [u8; 64] = [0u8; 64]
+        let out_buf: [u8; 64] = [0u8; 64]
+        let in_len: u64 = 0
+        let out_len: u64 = 0
+        let names_ok = native_ai.ort.OrtSys.session_names(sess, mut in_buf, mut in_len, mut out_buf, mut out_len)
+        assert names_ok == 1i32
+        assert in_len > 0u64
+        assert out_len > 0u64
+
+        let input: Vec<f32> = Vec.with_capacity(3u64 * 64u64 * 64u64)
+        for _ in 0u64..(3u64 * 64u64 * 64u64) {
+            input.push(0.0f32)
+        }
+        let in_shape = native_ai.ort.TensorShape { d0: 1i64, d1: 3i64, d2: 64i64, d3: 64i64, rank: 4u32 }
+        let output: Vec<f32> = Vec.with_capacity(64u64 * 64u64)
+        for _ in 0u64..(64u64 * 64u64) {
+            output.push(0.0f32)
+        }
+        let out_shape = native_ai.ort.TensorShape {}
+        let n = native_ai.ort.OrtSys.run_f32(
+            ctx,
+            sess,
+            "",
+            input,
+            in_shape,
+            "",
+            mut output,
+            mut out_shape,
+        )
+        assert n == 4096i64
+        assert out_shape.rank == 4u32
+        assert out_shape.d0 == 1i64
+        assert out_shape.d1 == 1i64
+        assert out_shape.d2 == 64i64
+        assert out_shape.d3 == 64i64
+
+        native_ai.ort.OrtSys.session_destroy(sess)
+
+        // Also test PP-OCRv6 Tiny recognition session + zero-copy run_f32_argmax.
+        let rec = native_ai.ort.OrtSys.session_create(
+            ctx,
+            "models\\v6\\PP-OCRv6_rec_tiny.onnx",
+            4u32,
+        )
+        assert rec != 0u64
+        let rec_in: Vec<f32> = Vec.with_capacity(3u64 * 48u64 * 320u64)
+        for _ in 0u64..(3u64 * 48u64 * 320u64) { rec_in.push(0.0f32) }
+        let rec_in_shape = native_ai.ort.TensorShape { d0: 1i64, d1: 3i64, d2: 48i64, d3: 320i64, rank: 4u32 }
+        let idx_out: [u32; 128] = [0u32; 128]
+        let prob_out: [f32; 128] = [0.0f32; 128]
+        let rec_out_shape = native_ai.ort.TensorShape {}
+        let rows = native_ai.ort.OrtSys.run_f32_argmax(
+            ctx,
+            rec,
+            "",
+            rec_in,
+            rec_in_shape,
+            "",
+            mut idx_out,
+            mut prob_out,
+            mut rec_out_shape,
+        )
+        assert rows > 0i64
+        assert rec_out_shape.rank == 3u32
+        assert rec_out_shape.d0 == 1i64
+        assert rec_out_shape.d2 == 6906i64
+        native_ai.ort.OrtSys.session_destroy(rec)
+        assert native_ai.ort.get_exe_dir().len() > 0u64
+
+        native_ai.ort.OrtSys.shutdown(ctx)
+    }
+}

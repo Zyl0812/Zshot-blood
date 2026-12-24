@@ -1,0 +1,1065 @@
+namespace app
+
+/// Top-level CLI router and resident system-tray application loop.
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    app.AppGui,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    native_ai.net.NetSys,
+    native_ai.ort.OrtSys,
+    std.tasks.Tasks,
+} {
+    native_sys.platform.PlatformSys.set_dpi_aware()
+    if args.len() > 0u64 {
+        let _ = app.AppGui.attach_console()
+        if app.cli.try_dispatch_cli(args) is .Some(exit_code) {
+            return exit_code
+        }
+    }
+    run_resident()
+}
+
+@derive(Copy)
+priv struct ExportOpts {
+    width: i32
+    height: i32
+    save_file: bool
+    copy_clip: bool
+    save_as: bool
+    force_opaque: bool
+}
+
+priv struct ResidentApp {
+    instance: u64
+    cap: u64
+    ren: u64
+    host: u64
+    overlay_win: u64
+    running: bool
+    recording_hotkey: bool
+    settings: core.config.Settings
+    overlay: app.overlay.OverlayState
+    pin_mgr: app.pin.PinManager
+    settings_win: app.settings.SettingsState
+    ocr_engine: ai.ocr_engine.OcrEngine
+    shot_perf: Option<core.perf.PerfSession>
+}
+
+priv fn wall_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0i64 { (ts.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+}
+
+priv fn log_app(msg: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    core.perf.append_log_file("app.log", core.perf.format_log_line(wall_epoch_secs(), msg))
+}
+
+priv fn bindings_to_c(b: core.hotkey.HotkeyBindings) -> native_sys.platform.HotkeyBindingsC {
+    native_sys.platform.HotkeyBindingsC {
+        region_key: native_sys.platform.HotkeySpec {
+            modifiers: b.region_key.modifiers,
+            vk: b.region_key.vk,
+        },
+        copy_only: native_sys.platform.HotkeySpec {
+            modifiers: b.copy_only.modifiers,
+            vk: b.copy_only.vk,
+        },
+        fullscreen: native_sys.platform.HotkeySpec {
+            modifiers: b.fullscreen.modifiers,
+            vk: b.fullscreen.vk,
+        },
+    }
+}
+
+priv fn tray_hints_for_bindings(b: core.hotkey.HotkeyBindings) -> (str, str, str) {
+    (
+        core.hotkey.format(b.region_key),
+        core.hotkey.format(b.copy_only),
+        core.hotkey.format(b.fullscreen),
+    )
+}
+
+priv fn ocr_config_changed(old: core.config.OcrConfig, next: core.config.OcrConfig) -> bool {
+    old.fast != next.fast || old.models_dir != next.models_dir
+}
+
+priv fn pick_save_png_path(
+    initial_dir: str,
+    default_name: str,
+) -> Option<str> needs { native_sys.platform.PlatformSys } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    let n = native_sys.platform.PlatformSys.pick_save_png(0u64, initial_dir, default_name, mut buf)
+    if n == 0u64 {
+        return .None
+    }
+    let path = std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+    if path.trim().is_empty() {
+        return .None
+    }
+    .Some(path)
+}
+
+priv fn write_png_file(
+    path: str,
+    bgra: [u8],
+    w: u32,
+    h: u32,
+    stride: u32,
+    force_opaque: bool,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { core.error.ZshotError } {
+    let png = core.png_codec.encode_bgra_png_par(bgra, w, h, stride, force_opaque)?
+    let png_len = png.len()
+    try {
+        std.sys.Fs.write(path, png)?
+    } catch {
+        std.sys.IoError { .. } => fail core.error.ZshotError.io("failed to write PNG: $path")
+    }
+    png_len
+}
+
+priv fn handle_export(
+    bgra: [u8],
+    opts: ExportOpts,
+    settings: core.config.Settings,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_sys.platform.PlatformSys,
+    std.tasks.Tasks,
+} {
+    if opts.width <= 0i32 || opts.height <= 0i32 {
+        return
+    }
+    let w = opts.width.to_u32()
+    let h = opts.height.to_u32()
+    let stride = w * 4u32
+    let need = stride.to_u64() * h.to_u64()
+    if bgra.len() < need {
+        log_app("export skipped: truncated BGRA buffer (len=${bgra.len()}, need=$need)")
+        return
+    }
+
+    if opts.copy_clip {
+        let ok = native_sys.platform.PlatformSys.clipboard_set_dib(bgra, w, h, stride)
+        if ok == 0i32 {
+            log_app("clipboard write failed: ${w}x${h}")
+        } else {
+            log_app("clipboard: ${w}x${h} copied")
+        }
+    }
+
+    if !opts.save_file && !opts.save_as {
+        return
+    }
+
+    let pics = native_sys.platform.known_folder(native_sys.platform.FOLDER_PICTURES)
+    let save_dir = core.config.resolve_save_dir(settings, pics)
+    let lt = native_sys.platform.LocalTime {}
+    native_sys.platform.PlatformSys.local_time(mut lt)
+    let stem = core.config.format_screenshot_stem(
+        lt.year.to_u32(),
+        lt.month.to_u32(),
+        lt.day.to_u32(),
+        lt.hour.to_u32(),
+        lt.minute.to_u32(),
+        lt.second.to_u32(),
+    )
+
+    let _ = try {
+        std.sys.Fs.make_dir_all(save_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let target_path: str = if opts.save_as {
+        let .Some(chosen) = pick_save_png_path(save_dir, "$stem.png") else {
+            return
+        }
+        chosen
+    } else {
+        core.config.unique_png_path(save_dir, stem)
+    }
+
+    let write_err = ""
+    let written_bytes: u64 = 0u64
+    try {
+        written_bytes = write_png_file(
+            target_path,
+            bgra,
+            w,
+            h,
+            stride,
+            opts.force_opaque,
+        )?
+    } catch {
+        core.error.ZshotError { msg, .. } => {
+            write_err = msg
+        }
+    }
+
+    if !write_err.is_empty() {
+        log_app("png write failed: $write_err")
+    } else {
+        log_app("saved: $target_path (${w}x${h}, $written_bytes bytes)")
+    }
+}
+
+priv fn stop_recording_if_active(mut rt: ResidentApp) needs { native_sys.platform.PlatformSys } {
+    if rt.recording_hotkey {
+        rt.recording_hotkey = false
+        if rt.host != 0u64 {
+            native_sys.platform.PlatformSys.hook_stop_record(rt.host)
+        }
+    }
+}
+
+priv fn cancel_hotkey_recording(mut rt: ResidentApp) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    native_sys.platform.PlatformSys,
+    native_render.RenderSys,
+} {
+    let was_recording = rt.recording_hotkey
+    stop_recording_if_active(mut rt)
+    if was_recording && rt.settings_win.is_open() {
+        let _ = rt.settings_win.on_hotkey_recorded(0u64, rt.ren)
+    }
+}
+
+priv fn apply_settings_update(
+    mut rt: ResidentApp,
+    cfg: core.config.Settings,
+) needs { native_ai.ort.OrtSys } {
+    let ocr_changed = ocr_config_changed(rt.settings.ocr, cfg.ocr)
+    rt.settings = cfg.clone()
+    rt.ocr_engine.fast_mode = rt.settings.ocr.fast
+    if ocr_changed && rt.ocr_engine.is_loaded() {
+        rt.ocr_engine.unload()
+    }
+}
+
+priv fn apply_hotkeys_update(
+    mut rt: ResidentApp,
+    cfg: core.config.Settings,
+) needs { native_sys.platform.PlatformSys } {
+    stop_recording_if_active(mut rt)
+    rt.settings = cfg.clone()
+    let bindings = core.hotkey.HotkeyBindings.from_settings(rt.settings.hotkeys)
+    let (h_reg, h_copy, h_full) = tray_hints_for_bindings(bindings)
+    if rt.host != 0u64 {
+        let _ = native_sys.platform.PlatformSys.hook_update(rt.host, bindings_to_c(bindings))
+        native_sys.platform.PlatformSys.tray_update_hints(rt.host, h_reg, h_copy, h_full)
+    }
+}
+
+priv fn handle_settings_action(
+    mut rt: ResidentApp,
+    act: app.settings.SettingsAction,
+) needs {
+    native_sys.platform.PlatformSys,
+    native_ai.ort.OrtSys,
+} {
+    match act {
+        .None => {}
+        .SettingsChanged { cfg } => {
+            apply_settings_update(mut rt, cfg)
+        }
+        .HotkeysChanged { cfg } => {
+            apply_hotkeys_update(mut rt, cfg)
+        }
+        .StartRecordHotkey { .. } => {
+            if rt.host != 0u64 {
+                if native_sys.platform.PlatformSys.hook_start_record(rt.host) != 0i32 {
+                    rt.recording_hotkey = true
+                }
+            }
+        }
+        .StopRecordHotkey => {
+            stop_recording_if_active(mut rt)
+        }
+        .Closed => {
+            stop_recording_if_active(mut rt)
+        }
+    }
+}
+
+priv fn open_settings(mut rt: ResidentApp) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_render.RenderSys,
+    native_sys.platform.PlatformSys,
+    native_ai.net.NetSys,
+} {
+    let cfg = rt.settings.clone()
+    rt.settings_win.open(rt.ren, cfg)
+    let shwnd = rt.settings_win.hwnd()
+    if shwnd != 0u64 {
+        log_app("settings opened")
+    }
+}
+
+priv fn collect_snap_windows(
+    rt: ResidentApp,
+    ov_hwnd: u64,
+) -> Vec<core.geom.IRect> needs { native_sys.platform.PlatformSys } {
+    let raw: [native_sys.platform.SnapWindow; 128] = [native_sys.platform.SnapWindow {}; 128]
+    let n = native_sys.platform.PlatformSys.enum_snap_windows(ov_hwnd, mut raw)
+    let host_hwnd = if rt.host != 0u64 {
+        native_sys.platform.PlatformSys.host_hwnd(rt.host)
+    } else {
+        0u64
+    }
+    let out: Vec<core.geom.IRect> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let sw = raw[i]
+        if sw.hwnd != 0u64 && (sw.hwnd == ov_hwnd || sw.hwnd == host_hwnd || rt.pin_mgr.owns_hwnd(sw.hwnd)) {
+            continue
+        }
+        out.push(core.geom.IRect {
+            x: sw.rect.x,
+            y: sw.rect.y,
+            w: sw.rect.w,
+            h: sw.rect.h,
+        })
+    }
+    out
+}
+
+priv fn trigger_region_shot(
+    mut rt: ResidentApp,
+    copy_only: bool,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+} {
+    if rt.overlay.is_open() {
+        return
+    }
+    cancel_hotkey_recording(mut rt)
+
+    let t2 = native_sys.platform.PlatformSys.qpc_ns()
+    let perf = core.perf.PerfSession.start(t2)
+    perf.mark("T2", t2)
+    let label = if copy_only { "CopyOnly" } else { "Region" }
+    log_app("capture start: $label")
+
+    let ren = rt.ren
+    let cap = rt.cap
+    rt.overlay_win = rt.overlay.ensure_window(ren)
+    if rt.overlay_win == 0u64 {
+        log_app("overlay_create failed")
+        return
+    }
+    let ov_hwnd = rt.overlay.hwnd()
+
+    let frame = native_sys.capture.FrameInfo {}
+    let ok = native_sys.capture.CaptureSys.capture(cap, 0u64, mut frame)
+    if ok == 0i32 || frame.frame_handle == 0u64 || frame.width == 0u32 || frame.height == 0u32 {
+        if frame.frame_handle != 0u64 {
+            native_sys.capture.CaptureSys.release_frame(frame.frame_handle)
+        }
+        log_app("capture failed: $label")
+        return
+    }
+    perf.mark("T3", native_sys.platform.PlatformSys.qpc_ns())
+    log_app("capture ok: ${frame.width}x${frame.height} hdr=${frame.is_hdr} dxgi_dup=${frame.used_dxgi_dup}")
+
+    let snap_windows = collect_snap_windows(rt, ov_hwnd)
+    let cfg = rt.settings.clone()
+    let started = rt.overlay.begin_shot(cap, ren, copy_only, cfg, snap_windows, frame)
+    if !started {
+        native_sys.capture.CaptureSys.release_frame(frame.frame_handle)
+        log_app("overlay begin_shot failed")
+        return
+    }
+    perf.mark("T6", native_sys.platform.PlatformSys.qpc_ns())
+    rt.shot_perf = .Some(perf)
+    log_app("overlay open")
+}
+
+priv fn trigger_fullscreen_shot(mut rt: ResidentApp) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    std.tasks.Tasks,
+} {
+    if rt.overlay.is_open() {
+        return
+    }
+    cancel_hotkey_recording(mut rt)
+
+    let t2 = native_sys.platform.PlatformSys.qpc_ns()
+    let perf = core.perf.PerfSession.start(t2)
+    perf.mark("T2", t2)
+    log_app("capture start: Fullscreen")
+
+    let cap = rt.cap
+    let target_mon = native_sys.capture.CaptureSys.monitor_from_foreground(cap)
+    let frame = native_sys.capture.FrameInfo {}
+    let ok = native_sys.capture.CaptureSys.capture(cap, target_mon, mut frame)
+    if ok == 0i32 || frame.frame_handle == 0u64 || frame.width == 0u32 || frame.height == 0u32 {
+        if frame.frame_handle != 0u64 {
+            native_sys.capture.CaptureSys.release_frame(frame.frame_handle)
+        }
+        log_app("capture failed: Fullscreen")
+        return
+    }
+    perf.mark("T3", native_sys.platform.PlatformSys.qpc_ns())
+    log_app("capture ok: ${frame.width}x${frame.height} hdr=${frame.is_hdr} dxgi_dup=${frame.used_dxgi_dup}")
+
+    let need = frame.width.to_u64() * frame.height.to_u64() * 4u64
+    let bgra = std.Vec.zeroed_u8(need)
+    let got = native_sys.capture.CaptureSys.read_bgra_full(cap, frame.frame_handle, mut bgra)
+    native_sys.capture.CaptureSys.release_frame(frame.frame_handle)
+    if got != need {
+        log_app("fullscreen readback failed: got=$got need=$need")
+        return
+    }
+
+    handle_export(
+        bgra.view_of(),
+        ExportOpts {
+            width: frame.width.to_i32(),
+            height: frame.height.to_i32(),
+            save_file: true,
+            copy_clip: true,
+            save_as: false,
+            force_opaque: true,
+        },
+        rt.settings,
+    )
+    perf.mark("T7", native_sys.platform.PlatformSys.qpc_ns())
+    core.perf.append_log_file("perf.log", perf.format_log_line(wall_epoch_secs()))
+}
+
+priv fn run_overlay_ocr(
+    mut rt: ResidentApp,
+    bgra: [u8],
+    width: i32,
+    height: i32,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_render.RenderSys,
+    native_ai.ort.OrtSys,
+} {
+    let ren = rt.ren
+    let cfg = rt.settings.clone()
+    if width <= 0i32 || height <= 0i32 {
+        rt.overlay.set_ocr_result("", "无效的截图区域", ren, cfg)
+        return
+    }
+    let .Some(models_dir) = ai.ocr_engine.resolve_models_dir(cfg.ocr.models_dir) else {
+        log_app("ocr failed: models/v6 directory not found")
+        rt.overlay.set_ocr_result("", "未找到 PP-OCRv6 模型目录 (models\\v6)", ren, cfg)
+        return
+    }
+
+    let w = width.to_u32()
+    let h = height.to_u32()
+    let text_out = ""
+    let err_out = ""
+    try {
+        text_out = rt.ocr_engine.recognize_bgra(
+            bgra,
+            w,
+            h,
+            w * 4u32,
+            models_dir,
+            cfg.ocr.fast,
+        )?
+    } catch {
+        core.error.ZshotError { msg, .. } => {
+            err_out = msg
+        }
+    }
+    if !err_out.is_empty() {
+        log_app("ocr failed: $err_out")
+    }
+    rt.overlay.set_ocr_result(text_out, err_out, ren, cfg)
+}
+
+priv fn run_overlay_translate(
+    mut rt: ResidentApp,
+    text: str,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_render.RenderSys,
+    native_ai.net.NetSys,
+} {
+    let ren = rt.ren
+    let cfg = rt.settings.clone()
+    let tr_out = ""
+    let err_out = ""
+    try {
+        tr_out = ai.translate.translate(cfg.translation, text)?
+    } catch {
+        core.error.ZshotError { msg, .. } => {
+            err_out = msg
+        }
+    }
+    if !err_out.is_empty() {
+        log_app("translate failed: $err_out")
+    }
+    rt.overlay.set_translate_result(tr_out, err_out, ren, cfg)
+}
+
+priv fn handle_overlay_action(
+    mut rt: ResidentApp,
+    act: app.overlay.OverlayAction,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    native_ai.net.NetSys,
+    native_ai.ort.OrtSys,
+    std.tasks.Tasks,
+} {
+    match act {
+        .None => {}
+        .Cancel => {
+            if rt.overlay.is_open() {
+                rt.overlay.hide(rt.ren, rt.cap)
+            }
+            rt.shot_perf = .None
+        }
+        .Export { bgra, width, height, save_file, copy_clip, save_as } => {
+            if rt.overlay.is_open() {
+                rt.overlay.hide(rt.ren, rt.cap)
+            }
+            rt.shot_perf = .None
+            handle_export(
+                bgra.view_of(),
+                ExportOpts {
+                    width,
+                    height,
+                    save_file,
+                    copy_clip,
+                    save_as,
+                    force_opaque: true,
+                },
+                rt.settings,
+            )
+        }
+        .Pin { bgra, width, height, screen_x, screen_y } => {
+            if rt.overlay.is_open() {
+                rt.overlay.hide(rt.ren, rt.cap)
+            }
+            rt.shot_perf = .None
+            let pin_id = rt.pin_mgr.add_pin(rt.ren, bgra, width, height, screen_x, screen_y)
+            if pin_id == 0u64 {
+                log_app("pin create failed (${width}x${height})")
+            } else {
+                log_app("pin #$pin_id opened (${width}x${height}, active=${rt.pin_mgr.count()})")
+            }
+        }
+        .RequestOcr { bgra, width, height } => {
+            run_overlay_ocr(mut rt, bgra.view_of(), width, height)
+        }
+        .RequestTranslate { text } => {
+            run_overlay_translate(mut rt, text)
+        }
+    }
+}
+
+priv fn handle_plat_event(
+    mut rt: ResidentApp,
+    ev: native_sys.platform.PlatEvent,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    native_ai.net.NetSys,
+    native_ai.ort.OrtSys,
+    std.tasks.Tasks,
+} {
+    let kind = ev.kind
+    if kind == native_sys.platform.EV_HOTKEY {
+        let act_id = ev.param1.to_u32()
+        if act_id == native_sys.platform.ACT_REGION {
+            trigger_region_shot(mut rt, false)
+        } else if act_id == native_sys.platform.ACT_COPY_ONLY {
+            trigger_region_shot(mut rt, true)
+        } else if act_id == native_sys.platform.ACT_FULLSCREEN {
+            trigger_fullscreen_shot(mut rt)
+        }
+        return
+    }
+
+    if kind == native_sys.platform.EV_TRAY_CMD {
+        let cmd = ev.param1.to_u32()
+        if cmd == native_sys.platform.TRAY_CMD_REGION {
+            trigger_region_shot(mut rt, false)
+        } else if cmd == native_sys.platform.TRAY_CMD_COPY_ONLY {
+            trigger_region_shot(mut rt, true)
+        } else if cmd == native_sys.platform.TRAY_CMD_FULLSCREEN {
+            trigger_fullscreen_shot(mut rt)
+        } else if cmd == native_sys.platform.TRAY_CMD_SETTINGS {
+            open_settings(mut rt)
+        } else if cmd == native_sys.platform.TRAY_CMD_QUIT {
+            rt.running = false
+        }
+        return
+    }
+
+    if kind == native_sys.platform.EV_OPEN_SETTINGS {
+        open_settings(mut rt)
+        return
+    }
+
+    if kind == native_sys.platform.EV_HOTKEY_RECORDED {
+        if rt.settings_win.is_open() {
+            let sact = rt.settings_win.on_hotkey_recorded(ev.param1, rt.ren)
+            handle_settings_action(mut rt, sact)
+        } else {
+            stop_recording_if_active(mut rt)
+        }
+        return
+    }
+
+    if kind == native_sys.platform.EV_QUIT {
+        rt.running = false
+    }
+}
+
+priv fn handle_ui_event(
+    mut rt: ResidentApp,
+    ev: native_render.UiEvent,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    native_ai.net.NetSys,
+    native_ai.ort.OrtSys,
+    std.tasks.Tasks,
+} {
+    if ev.win_kind == native_render.WIN_OVERLAY {
+        if ev.kind == native_render.UI_EV_READY_SENTINEL {
+            let taken = std.mem.replace(mut rt.shot_perf, .None)
+            if taken is .Some(perf) {
+                perf.mark("T7", native_sys.platform.PlatformSys.qpc_ns())
+                core.perf.append_log_file("perf.log", perf.format_log_line(wall_epoch_secs()))
+            }
+        }
+        let ren = rt.ren
+        let cap = rt.cap
+        let cfg = rt.settings.clone()
+        let act = rt.overlay.handle_render_event(ev, ren, cap, cfg)
+        handle_overlay_action(mut rt, act)
+        return
+    }
+
+    if ev.win_kind == native_render.WIN_PIN || ev.win_kind == native_render.WIN_PIN_TOOLBAR {
+        let ren = rt.ren
+        let cfg = rt.settings.clone()
+        let pact = rt.pin_mgr.handle_render_event(ev, ren, cfg)
+        match pact {
+            .None => {}
+            .Export { bgra, width, height, save_file, copy_clip, save_as } => {
+                handle_export(
+                    bgra.view_of(),
+                    ExportOpts {
+                        width,
+                        height,
+                        save_file,
+                        copy_clip,
+                        save_as,
+                        force_opaque: false,
+                    },
+                    rt.settings,
+                )
+            }
+        }
+        return
+    }
+
+    if ev.win_kind == native_render.WIN_SETTINGS {
+        if rt.settings_win.is_open() {
+            let sact = rt.settings_win.handle_render_event(ev, rt.ren)
+            handle_settings_action(mut rt, sact)
+        }
+    }
+}
+
+priv fn shutdown_resident(mut rt: ResidentApp) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    native_ai.ort.OrtSys,
+} {
+    log_app("shutting down (pins=${rt.pin_mgr.count()})")
+    rt.overlay.hide(rt.ren, rt.cap)
+    if rt.overlay_win != 0u64 && rt.ren != 0u64 {
+        native_render.RenderSys.overlay_destroy(rt.ren, rt.overlay_win)
+        rt.overlay_win = 0u64
+    }
+    if rt.ren != 0u64 {
+        rt.pin_mgr.close_all(rt.ren)
+        rt.settings_win.close(rt.ren)
+    }
+    rt.ocr_engine.unload()
+    stop_recording_if_active(mut rt)
+    if rt.host != 0u64 {
+        native_sys.platform.PlatformSys.tray_destroy(rt.host)
+        native_sys.platform.PlatformSys.hook_uninstall(rt.host)
+        native_sys.platform.PlatformSys.host_destroy(rt.host)
+        rt.host = 0u64
+    }
+    if rt.ren != 0u64 {
+        native_render.RenderSys.shutdown(rt.ren)
+        rt.ren = 0u64
+    }
+    if rt.cap != 0u64 {
+        native_sys.capture.CaptureSys.shutdown(rt.cap)
+        rt.cap = 0u64
+    }
+    if rt.instance != 0u64 {
+        native_sys.platform.PlatformSys.single_instance_release(rt.instance)
+        rt.instance = 0u64
+    }
+}
+
+priv fn run_resident() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    native_sys.platform.PlatformSys,
+    native_sys.capture.CaptureSys,
+    native_render.RenderSys,
+    native_ai.net.NetSys,
+    native_ai.ort.OrtSys,
+    std.tasks.Tasks,
+} {
+    let t0 = native_sys.platform.PlatformSys.qpc_ns()
+    let boot_perf = core.perf.PerfSession.start(t0)
+    boot_perf.mark("T0", t0)
+
+    let instance = native_sys.platform.PlatformSys.single_instance_acquire()
+    if instance == 0u64 {
+        log_app("Zshot is already running")
+        return 0u8
+    }
+
+    let settings = core.config.load_settings()
+    let bindings = core.hotkey.HotkeyBindings.from_settings(settings.hotkeys)
+    let (h_reg, h_copy, h_full) = tray_hints_for_bindings(bindings)
+
+    let cap = native_sys.capture.CaptureSys.init()
+    if cap == 0u64 {
+        log_app("CaptureSys.init failed")
+        native_sys.platform.PlatformSys.single_instance_release(instance)
+        return 1u8
+    }
+    native_sys.capture.CaptureSys.warm_up(cap)
+
+    let d3d_dev = native_sys.capture.CaptureSys.d3d11_device(cap)
+    let ren = native_render.RenderSys.init(d3d_dev)
+    if ren == 0u64 {
+        log_app("RenderSys.init failed")
+        native_sys.capture.CaptureSys.shutdown(cap)
+        native_sys.platform.PlatformSys.single_instance_release(instance)
+        return 1u8
+    }
+
+    let host = native_sys.platform.PlatformSys.host_create()
+    if host == 0u64 {
+        log_app("PlatformSys.host_create failed")
+        native_render.RenderSys.shutdown(ren)
+        native_sys.capture.CaptureSys.shutdown(cap)
+        native_sys.platform.PlatformSys.single_instance_release(instance)
+        return 1u8
+    }
+
+    let hook_rc = native_sys.platform.PlatformSys.hook_install(host, bindings_to_c(bindings))
+    if hook_rc == 0i32 {
+        log_app("hook_install failed: neither LL hook nor RegisterHotKey active")
+    } else if hook_rc == 2i32 {
+        log_app("LL hook unavailable; using RegisterHotKey fallback")
+    }
+
+    if native_sys.platform.PlatformSys.tray_create(host, h_reg, h_copy, h_full) == 0i32 {
+        log_app("tray_create failed")
+        native_sys.platform.PlatformSys.hook_uninstall(host)
+        native_sys.platform.PlatformSys.host_destroy(host)
+        native_render.RenderSys.shutdown(ren)
+        native_sys.capture.CaptureSys.shutdown(cap)
+        native_sys.platform.PlatformSys.single_instance_release(instance)
+        return 1u8
+    }
+
+    let overlay = app.overlay.OverlayState.new()
+    let overlay_win = overlay.ensure_window(ren)
+    let dll_dir = native_ai.ort.get_exe_dir()
+    let ocr_engine = ai.ocr_engine.OcrEngine.with_dll_dir(settings.ocr.fast, dll_dir, 0u32)
+
+    let rt = ResidentApp {
+        instance,
+        cap,
+        ren,
+        host,
+        overlay_win,
+        running: true,
+        recording_hotkey: false,
+        settings: settings.clone(),
+        overlay,
+        pin_mgr: app.pin.PinManager.new(),
+        settings_win: app.settings.SettingsState.new(settings),
+        ocr_engine,
+        shot_perf: .None,
+    }
+
+    boot_perf.mark("T1", native_sys.platform.PlatformSys.qpc_ns())
+    core.perf.append_log_file("perf.log", boot_perf.format_log_line(wall_epoch_secs()))
+    log_app("resident ready (hook=$hook_rc)")
+
+    let plat_evs: [native_sys.platform.PlatEvent; 32] = [native_sys.platform.PlatEvent {}; 32]
+    let ui_evs: [native_render.UiEvent; 64] = [native_render.UiEvent {}; 64]
+    let last_idle_check_ns = std.sys.Clock.now()
+
+    while rt.running {
+        // 1. Non-blocking drain of both platform and render queues.
+        let n_plat = native_sys.platform.PlatformSys.poll_events(rt.host, 0u32, mut plat_evs)
+        for i in 0u64..n_plat {
+            handle_plat_event(mut rt, plat_evs[i])
+            if !rt.running { break }
+        }
+        if !rt.running { break }
+
+        let n_ui = native_render.RenderSys.poll_events(rt.ren, 0u32, mut ui_evs)
+        for i in 0u64..n_ui {
+            handle_ui_event(mut rt, ui_evs[i])
+            if !rt.running { break }
+        }
+        if !rt.running { break }
+
+        // 2. Check 60s OCR idle auto-unload at most once per second.
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= last_idle_check_ns + 1_000_000_000u64 {
+            last_idle_check_ns = now_ns
+            if rt.ocr_engine.maybe_unload_idle() {
+                log_app("ocr engine unloaded after 60s idle")
+            }
+        }
+
+        // 3. Sleep only when both queues drained empty.
+        // While any UI window (overlay/pin/settings) is active, wait inside RenderSys so
+        // mouse/key/timer/IME/WM_APP+32 events wake in 0ms and preserve the IME commit barrier
+        // and WM_QUIT re-post; when idle in tray, wait inside PlatformSys.
+        if n_plat == 0u64 && n_ui == 0u64 {
+            let active_ui = rt.overlay.is_open() || rt.settings_win.is_open() || rt.pin_mgr.count() > 0u64
+            if active_ui {
+                let n_wait_ui = native_render.RenderSys.poll_events(rt.ren, 100u32, mut ui_evs)
+                for i in 0u64..n_wait_ui {
+                    handle_ui_event(mut rt, ui_evs[i])
+                    if !rt.running { break }
+                }
+            } else {
+                let n_wait_plat = native_sys.platform.PlatformSys.poll_events(rt.host, 500u32, mut plat_evs)
+                for i in 0u64..n_wait_plat {
+                    handle_plat_event(mut rt, plat_evs[i])
+                    if !rt.running { break }
+                }
+            }
+        }
+    }
+
+    shutdown_resident(mut rt)
+    0u8
+}
+
+test "app cli version smoke" {
+    assert ai.update.APP_VERSION == "0.3.0"
+}
+
+test "app hotkey bindings conversion and tray hints" {
+    let custom = core.config.HotkeysConfig {
+        region_key: "Ctrl+Shift+A",
+        copy_only: "Alt+W",
+        fullscreen: "F12",
+    }
+    let b = core.hotkey.HotkeyBindings.from_settings(custom)
+    let c = bindings_to_c(b)
+    assert c.region_key.modifiers == (core.hotkey.MOD_CTRL | core.hotkey.MOD_SHIFT)
+    assert c.region_key.vk == 0x41u32
+    assert c.copy_only.modifiers == core.hotkey.MOD_ALT
+    assert c.copy_only.vk == 0x57u32
+    assert c.fullscreen.modifiers == 0u32
+    assert c.fullscreen.vk == 0x7Bu32
+
+    let (r, cp, f) = tray_hints_for_bindings(b)
+    assert r == "Ctrl+Shift+A"
+    assert cp == "Alt+W"
+    assert f == "F12"
+}
+
+test "app ocr config change detection" {
+    let a = core.config.OcrConfig { models_dir: .None, fast: false }
+    let b = core.config.OcrConfig { models_dir: .None, fast: true }
+    let c = core.config.OcrConfig { models_dir: .Some("D:\\models\\v6"), fast: false }
+    assert !ocr_config_changed(a, a)
+    assert ocr_config_changed(a, b)
+    assert ocr_config_changed(a, c)
+    assert ocr_config_changed(b, c)
+}
+
+test "app export writes opaque rgb8 and transparent rgba8 pngs" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("C:\\mem_out")?
+
+        // 1. Opaque 4x4 BGRA -> compact RGB8 PNG (color_type == 2)
+        let opaque_px: Vec<u8> = std.Vec.zeroed_u8(4u64 * 4u64 * 4u64)
+        for i in 0u64..16u64 {
+            opaque_px[i * 4u64] = 10u8
+            opaque_px[i * 4u64 + 1u64] = 20u8
+            opaque_px[i * 4u64 + 2u64] = 200u8
+            opaque_px[i * 4u64 + 3u64] = 255u8
+        }
+        let p1 = core.config.unique_png_path("C:\\mem_out", "Zshot_20261224_103000")
+        assert p1 == "C:\\mem_out\\Zshot_20261224_103000.png"
+        let n1 = write_png_file(p1, opaque_px.view_of(), 4u32, 4u32, 16u32, false)?
+        assert n1 > 32u64
+        let raw1 = std.sys.Fs.read(p1)?
+        let dec1 = core.png_codec.decode_png(raw1.view_of())?
+        assert dec1.width == 4u32 && dec1.height == 4u32 && dec1.color_type == 2u8
+        assert dec1.pixels[0] == 200u8 && dec1.pixels[1] == 20u8 && dec1.pixels[2] == 10u8
+
+        // Same-second collision picks `_2.png` without overwriting first file.
+        let p2 = core.config.unique_png_path("C:\\mem_out", "Zshot_20261224_103000")
+        assert p2 == "C:\\mem_out\\Zshot_20261224_103000_2.png"
+
+        // 2. Staircase pin gap pixel (alpha == 0) -> RGBA8 PNG (color_type == 6) preserving transparency
+        let alpha_px = opaque_px.clone()
+        alpha_px[0u64] = 0u8
+        alpha_px[1u64] = 0u8
+        alpha_px[2u64] = 0u8
+        alpha_px[3u64] = 0u8
+        let n2 = write_png_file(p2, alpha_px.view_of(), 4u32, 4u32, 16u32, false)?
+        assert n2 > 32u64
+        let raw2 = std.sys.Fs.read(p2)?
+        let dec2 = core.png_codec.decode_png(raw2.view_of())?
+        assert dec2.width == 4u32 && dec2.height == 4u32 && dec2.color_type == 6u8
+        assert dec2.pixels[3] == 0u8
+        assert dec2.pixels[7] == 255u8
+
+        // 3. Desktop capture with alpha==0 GDI pixel + force_opaque: true -> compact RGB8 (no transparent hole)
+        let n3 = write_png_file("C:\\mem_out\\desktop_opaque.png", alpha_px.view_of(), 4u32, 4u32, 16u32, true)?
+        assert n3 > 32u64
+        let raw3 = std.sys.Fs.read("C:\\mem_out\\desktop_opaque.png")?
+        let dec3 = core.png_codec.decode_png(raw3.view_of())?
+        assert dec3.width == 4u32 && dec3.height == 4u32 && dec3.color_type == 2u8
+    }
+}
+
+test "app resident dispatch handles settings hotkeys pin and quit cleanly" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        native_sys.platform.PlatformSys,
+        native_sys.capture.CaptureSys,
+        native_render.RenderSys,
+        native_ai.net.NetSys,
+        native_ai.ort.OrtSys,
+        std.tasks.PoolTasks,
+    } {
+        let cap = native_sys.capture.CaptureSys.init()
+        assert cap != 0u64
+        let ren = native_render.RenderSys.init(native_sys.capture.CaptureSys.d3d11_device(cap))
+        assert ren != 0u64
+        let host = native_sys.platform.PlatformSys.host_create()
+        assert host != 0u64
+
+        let cfg = core.config.Settings {}
+        let bindings = core.hotkey.HotkeyBindings.from_settings(cfg.hotkeys)
+        let _ = native_sys.platform.PlatformSys.hook_install(host, bindings_to_c(bindings))
+
+        let rt = ResidentApp {
+            instance: 0u64,
+            cap,
+            ren,
+            host,
+            overlay_win: 0u64,
+            running: true,
+            recording_hotkey: false,
+            settings: cfg.clone(),
+            overlay: app.overlay.OverlayState.new(),
+            pin_mgr: app.pin.PinManager.new(),
+            settings_win: app.settings.SettingsState.new(cfg),
+            ocr_engine: ai.ocr_engine.OcrEngine.new(false),
+            shot_perf: .None,
+        }
+
+        // 1. Hotkey recording start -> cancel_hotkey_recording clears flag & Settings UI state -> HotkeysChanged updates settings.
+        open_settings(mut rt)
+        assert rt.settings_win.is_open()
+        rt.settings_win.recording_slot = 0i32
+        handle_settings_action(mut rt, .StartRecordHotkey { slot: 0i32 })
+        assert rt.recording_hotkey
+        cancel_hotkey_recording(mut rt)
+        assert !rt.recording_hotkey
+        assert rt.settings_win.recording_slot == -1i32
+
+        handle_settings_action(mut rt, .StartRecordHotkey { slot: 0i32 })
+        assert rt.recording_hotkey
+        let next_cfg = rt.settings.clone()
+        next_cfg.hotkeys.region_key = "Ctrl+Shift+Q"
+        handle_settings_action(mut rt, .HotkeysChanged { cfg: next_cfg })
+        assert !rt.recording_hotkey
+        assert rt.settings.hotkeys.region_key == "Ctrl+Shift+Q"
+        rt.settings_win.close(rt.ren)
+
+        // 2. SettingsChanged updates OCR fast mode.
+        let ocr_cfg = rt.settings.clone()
+        ocr_cfg.ocr.fast = true
+        handle_settings_action(mut rt, .SettingsChanged { cfg: ocr_cfg })
+        assert rt.settings.ocr.fast && rt.ocr_engine.fast_mode
+
+        // 3. Overlay Pin action creates a real pin and updates pin count.
+        let px = std.Vec.zeroed_u8(64u64 * 48u64 * 4u64)
+        for i in 0u64..(64u64 * 48u64) {
+            px[i * 4u64 + 3u64] = 255u8
+        }
+        handle_overlay_action(mut rt, .Pin { bgra: px, width: 64i32, height: 48i32, screen_x: 100i32, screen_y: 100i32 })
+        assert rt.pin_mgr.count() == 1u64
+
+        // 4. Platform EV_QUIT & TRAY_CMD_QUIT stop the resident loop cleanly.
+        handle_plat_event(mut rt, native_sys.platform.PlatEvent {
+            kind: native_sys.platform.EV_TRAY_CMD,
+            param1: native_sys.platform.TRAY_CMD_QUIT.to_u64(),
+        })
+        assert !rt.running
+
+        shutdown_resident(mut rt)
+        assert rt.pin_mgr.count() == 0u64
+        assert rt.ren == 0u64 && rt.cap == 0u64 && rt.host == 0u64
+    }
+}

@@ -1,0 +1,38 @@
+namespace core.exclusive
+
+/// Exclusive-fullscreen heuristic hints (matching Rust `exclusive::ExclusiveHints`).
+@derive(Copy, Eq, Show)
+pub struct ExclusiveHints {
+    pub dxgi_exclusive: bool = false
+    pub fg_covers_monitor: bool = false
+    pub frame_near_black: bool = false
+}
+
+/// DXGI output desktop attachment & shell D3D fullscreen state.
+@derive(Copy, Eq, Show)
+pub struct DxgiOutputState {
+    pub attached_to_desktop: bool = true
+    pub d3d_fullscreen_notification: bool = false
+}
+
+/// DXGI `AttachedToDesktop == false` or `QUNS_RUNNING_D3D_FULL_SCREEN` signals exclusive ownership.
+pub fn dxgi_output_is_exclusive(state: core.exclusive.DxgiOutputState) -> bool {
+    !state.attached_to_desktop || state.d3d_fullscreen_notification
+}
+
+/// True when DXGI reports exclusive ownership, or a covering foreground window
+/// coincides with a near-black WGC frame.
+pub fn is_exclusive_fullscreen(h: core.exclusive.ExclusiveHints) -> bool {
+    h.dxgi_exclusive || (h.fg_covers_monitor && h.frame_near_black)
+}
+
+test "exclusive fullscreen decision parity" {
+    assert !core.exclusive.is_exclusive_fullscreen(core.exclusive.ExclusiveHints {})
+    assert core.exclusive.is_exclusive_fullscreen(core.exclusive.ExclusiveHints { dxgi_exclusive: true })
+    assert core.exclusive.is_exclusive_fullscreen(core.exclusive.ExclusiveHints { fg_covers_monitor: true, frame_near_black: true })
+    assert !core.exclusive.is_exclusive_fullscreen(core.exclusive.ExclusiveHints { fg_covers_monitor: true, frame_near_black: false })
+    assert !core.exclusive.is_exclusive_fullscreen(core.exclusive.ExclusiveHints { fg_covers_monitor: false, frame_near_black: true })
+    assert core.exclusive.dxgi_output_is_exclusive(core.exclusive.DxgiOutputState { attached_to_desktop: false, d3d_fullscreen_notification: false })
+    assert !core.exclusive.dxgi_output_is_exclusive(core.exclusive.DxgiOutputState { attached_to_desktop: true, d3d_fullscreen_notification: false })
+    assert core.exclusive.dxgi_output_is_exclusive(core.exclusive.DxgiOutputState { attached_to_desktop: true, d3d_fullscreen_notification: true })
+}

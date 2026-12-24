@@ -1,0 +1,25 @@
+namespace app
+
+pub extern service AppGui {
+    fn attach_console() -> i32 = "zshot_app_attach_console"
+    fn write_stdout(utf8: [u8]) -> i32 = "zshot_app_write_stdout"
+    fn write_stderr(utf8: [u8]) -> i32 = "zshot_app_write_stderr"
+    fn self_exe_path(mut out: [u8]) -> u64 = "zshot_app_self_exe_path"
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        app.AppGui,
+        native_sys.platform.PlatformSys,
+        native_sys.capture.CaptureSys,
+        native_render.RenderSys,
+        native_ai.net.NetSys,
+        native_ai.ort.OrtSys,
+        std.tasks.PoolTasks,
+    } {
+        app.run(args)
+    }
+}

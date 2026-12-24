@@ -1,0 +1,102 @@
+namespace native_ai.net
+
+pub const HTTP_GET: u32 = 0
+pub const HTTP_POST: u32 = 1
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct HttpResult {
+    pub status_code: u32 = 0
+    pub win32_error: u32 = 0
+    pub body_len: u64 = 0
+    pub truncated: u32 = 0
+    pub pad: u32 = 0
+}
+
+pub extern service NetSys {
+    fn http_request(
+        method: u32,
+        url_utf8: [u8],
+        headers_utf8: [u8],
+        body_utf8: [u8],
+        timeout_ms: u32,
+        mut resp_out: [u8],
+        mut out_res: native_ai.net.HttpResult,
+    ) -> i32 = "zshot_net_http_request"
+
+    fn vault_get(
+        resource_utf8: [u8],
+        account_utf8: [u8],
+        mut out: [u8],
+    ) -> i64 = "zshot_net_vault_get"
+
+    fn vault_set(
+        resource_utf8: [u8],
+        account_utf8: [u8],
+        secret_utf8: [u8],
+    ) -> i32 = "zshot_net_vault_set"
+
+    fn open_url(url_utf8: [u8]) -> i32 = "zshot_net_open_url"
+}
+
+test "net vault missing key returns -1" {
+    provide { native_ai.net.NetSys } {
+        let buf: [u8; 64] = [0u8; 64]
+        let r = native_ai.net.NetSys.vault_get("__zshot_test_nonexistent_resource__", "__k__", mut buf)
+        assert r == -1i64
+    }
+}
+
+test "net vault WinRT PasswordVault round trip and cleanup" {
+    provide { native_ai.net.NetSys } {
+        let res = "Zshot.BloodTest.VaultRoundTrip"
+        let acc = "testApiKey"
+        let secret = "sk-test-blood-vault-123456-中文"
+        let updated = "sk-updated-987654"
+
+        // Ensure clean starting state.
+        let _ = native_ai.net.NetSys.vault_set(res, acc, "")
+
+        // Store initial secret and read back.
+        let ok1 = native_ai.net.NetSys.vault_set(res, acc, secret)
+        assert ok1 == 1i32
+
+        let buf: [u8; 256] = [0u8; 256]
+        let n1 = native_ai.net.NetSys.vault_get(res, acc, mut buf)
+        assert n1 > 0i64
+        let got1 = std.text.from_utf8_slice(buf[0u64..n1.to_u64()]) ?? ""
+        assert got1 == secret
+
+        // Overwrite with updated secret and verify replacement.
+        let ok2 = native_ai.net.NetSys.vault_set(res, acc, updated)
+        assert ok2 == 1i32
+        let n2 = native_ai.net.NetSys.vault_get(res, acc, mut buf)
+        assert n2 > 0i64
+        let got2 = std.text.from_utf8_slice(buf[0u64..n2.to_u64()]) ?? ""
+        assert got2 == updated
+
+        // Remove with empty secret and verify gone (leaving vault clean).
+        let ok3 = native_ai.net.NetSys.vault_set(res, acc, "")
+        assert ok3 == 1i32
+        let n3 = native_ai.net.NetSys.vault_get(res, acc, mut buf)
+        assert n3 == -1i64
+    }
+}
+
+test "net http invalid url reports win32 error" {
+    provide { native_ai.net.NetSys } {
+        let resp: [u8; 64] = [0u8; 64]
+        let res = native_ai.net.HttpResult {}
+        let ok = native_ai.net.NetSys.http_request(
+            native_ai.net.HTTP_GET,
+            "not-a-valid-url",
+            "",
+            "",
+            2000u32,
+            mut resp,
+            mut res,
+        )
+        assert ok == 0i32
+        assert res.win32_error != 0u32
+    }
+}

@@ -1,0 +1,945 @@
+namespace editor.toolbar
+
+// Overlay & Pin toolbar catalog, customizable visibility filtering, placement
+// geometry (bar, color swatches, OCR/translate panel, 12-item PinToolbar), and
+// button hit-testing. Exact parity with `crates/zshot/src/overlay/toolbar.rs`,
+// `annotate.rs::toolbar_item_at`, and `pin_edit.rs::toolbar_layout`.
+
+// --- String IDs (matching settings.json `hiddenToolbarItems` and Rust toolbar.rs) ---
+
+pub const COLOR: str = "color"
+pub const SELECT: str = "select"
+pub const RECT: str = "rect"
+pub const ELLIPSE: str = "ellipse"
+pub const LINE: str = "line"
+pub const ARROW: str = "arrow"
+pub const PEN: str = "pen"
+pub const TEXT: str = "text"
+pub const MOSAIC: str = "mosaic"
+pub const NUMBER: str = "number"
+pub const UNDO: str = "undo"
+pub const REDO: str = "redo"
+pub const CLEAR: str = "clear"
+pub const OCR: str = "ocr"
+pub const TRANSLATE: str = "translate"
+pub const LONG_CAPTURE: str = "longCapture"
+pub const PIN: str = "pin"
+pub const SAVE: str = "save"
+pub const COMPLETE: str = "complete"
+pub const CANCEL: str = "cancel"
+pub const COPY: str = "copy"
+
+pub const CUSTOMIZABLE: [str; 18] = [
+    COLOR,
+    SELECT,
+    RECT,
+    ELLIPSE,
+    LINE,
+    ARROW,
+    PEN,
+    TEXT,
+    MOSAIC,
+    NUMBER,
+    UNDO,
+    REDO,
+    CLEAR,
+    OCR,
+    TRANSLATE,
+    LONG_CAPTURE,
+    PIN,
+    SAVE,
+]
+
+pub const DEFAULT_HIDDEN: [str; 4] = [ELLIPSE, TEXT, NUMBER, REDO]
+
+pub const PHASE1_ITEMS: [str; 17] = [
+    SELECT,
+    RECT,
+    ARROW,
+    PEN,
+    MOSAIC,
+    TEXT,
+    COLOR,
+    UNDO,
+    REDO,
+    CLEAR,
+    OCR,
+    TRANSLATE,
+    LONG_CAPTURE,
+    PIN,
+    SAVE,
+    COMPLETE,
+    CANCEL,
+]
+
+/// The 12-item PinToolbar: overlay drawing tools without export, OCR, translate,
+/// long-capture, or pin. Hidden items from settings apply here too.
+pub const PIN_ITEMS: [str; 12] = [
+    SELECT,
+    RECT,
+    ARROW,
+    PEN,
+    MOSAIC,
+    TEXT,
+    COLOR,
+    UNDO,
+    REDO,
+    CLEAR,
+    COMPLETE,
+    CANCEL,
+]
+
+// --- Sizing constants (logical px) ---
+
+pub const BTN: f64 = 36.0
+pub const ICON: f32 = 20.0
+/// The colour button's swatch is smaller than the svg icons so it doesn't
+/// look oversized next to them.
+pub const SWATCH_ICON: f32 = 16.0
+pub const PAD: f64 = 4.0
+pub const ITEM_GAP: f64 = 2.0
+pub const H: f64 = 44.0
+pub const ANCHOR_GAP: f64 = 8.0
+pub const SWATCH: f64 = 22.0
+pub const SWATCH_GAP: f64 = 6.0
+
+@derive(Copy, Eq, Show)
+pub enum ToolbarItem {
+    Select
+    Rect
+    Arrow
+    Pen
+    Mosaic
+    Text
+    Undo
+    Redo
+    Clear
+    Pin
+    LongCapture
+    Ocr
+    Translate
+    Save
+    Cancel
+    Complete
+    Color
+    Ellipse
+    Line
+    Number
+    Copy
+}
+
+pub fn ToolbarItem.id(item: editor.toolbar.ToolbarItem) -> str {
+    match item {
+        .Select => SELECT
+        .Rect => RECT
+        .Arrow => ARROW
+        .Pen => PEN
+        .Mosaic => MOSAIC
+        .Text => TEXT
+        .Undo => UNDO
+        .Redo => REDO
+        .Clear => CLEAR
+        .Pin => PIN
+        .LongCapture => LONG_CAPTURE
+        .Ocr => OCR
+        .Translate => TRANSLATE
+        .Save => SAVE
+        .Cancel => CANCEL
+        .Complete => COMPLETE
+        .Color => COLOR
+        .Ellipse => ELLIPSE
+        .Line => LINE
+        .Number => NUMBER
+        .Copy => COPY
+    }
+}
+
+pub fn ToolbarItem.from_id(id: str) -> Option<editor.toolbar.ToolbarItem> {
+    match id {
+        "select" => .Some(.Select)
+        "rect" => .Some(.Rect)
+        "arrow" => .Some(.Arrow)
+        "pen" => .Some(.Pen)
+        "mosaic" => .Some(.Mosaic)
+        "text" => .Some(.Text)
+        "undo" => .Some(.Undo)
+        "redo" => .Some(.Redo)
+        "clear" => .Some(.Clear)
+        "pin" => .Some(.Pin)
+        "longCapture" => .Some(.LongCapture)
+        "ocr" => .Some(.Ocr)
+        "translate" => .Some(.Translate)
+        "save" => .Some(.Save)
+        "cancel" => .Some(.Cancel)
+        "complete" => .Some(.Complete)
+        "color" => .Some(.Color)
+        "ellipse" => .Some(.Ellipse)
+        "line" => .Some(.Line)
+        "number" => .Some(.Number)
+        "copy" => .Some(.Copy)
+        _ => .None
+    }
+}
+
+pub fn is_always_visible(item: editor.toolbar.ToolbarItem) -> bool {
+    item is .Cancel | .Complete
+}
+
+pub fn is_customizable(id: str) -> bool {
+    for i in 0u64..18u64 {
+        if CUSTOMIZABLE[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_visible(id: str, hidden: [str]) -> bool {
+    if id == COPY {
+        return false
+    }
+    if id == COMPLETE || id == CANCEL {
+        return true
+    }
+    if !is_customizable(id) {
+        return true
+    }
+    for h in hidden {
+        if h == id {
+            return false
+        }
+    }
+    true
+}
+
+pub fn visible_phase1_items(hidden: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(17u64)
+    for i in 0u64..17u64 {
+        let id = PHASE1_ITEMS[i]
+        if is_visible(id, hidden) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+pub fn visible_pin_items(hidden: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(12u64)
+    for i in 0u64..12u64 {
+        let id = PIN_ITEMS[i]
+        if is_visible(id, hidden) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+pub fn icon_id(id: str) -> Option<editor.icons.IconId> {
+    match id {
+        "select" => .Some(.Select)
+        "rect" => .Some(.Rect)
+        "arrow" => .Some(.Arrow)
+        "pen" => .Some(.Pen)
+        "mosaic" => .Some(.Mosaic)
+        "text" => .Some(.Text)
+        "undo" => .Some(.Undo)
+        "redo" => .Some(.Redo)
+        "clear" => .Some(.Clear)
+        "ocr" => .Some(.Ocr)
+        "translate" => .Some(.Translate)
+        "longCapture" => .Some(.LongCapture)
+        "pin" => .Some(.Pin)
+        "save" => .Some(.Save)
+        "complete" => .Some(.Complete)
+        "cancel" => .Some(.Cancel)
+        _ => .None
+    }
+}
+
+pub fn icon_path(id: str) -> Option<str> {
+    let .Some(icon) = icon_id(id) else {
+        return .None
+    }
+    .Some(icon.asset_path())
+}
+
+/// Hover label. Every `PHASE1_ITEMS` entry has one.
+pub fn label(id: str) -> str {
+    match id {
+        "select" => "选择"
+        "rect" => "矩形"
+        "arrow" => "箭头"
+        "pen" => "画笔"
+        "mosaic" => "马赛克"
+        "text" => "文字"
+        "color" => "颜色"
+        "undo" => "撤销"
+        "redo" => "重做"
+        "clear" => "清空"
+        "ocr" => "取字"
+        "translate" => "翻译"
+        "longCapture" => "长截图"
+        "pin" => "钉住"
+        "save" => "保存"
+        "complete" => "完成"
+        "cancel" => "取消"
+        _ => ""
+    }
+}
+
+// --- Sizing and Placement ---
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    let top = std.f64.max(lo, hi)
+    if x < lo { lo } else if x > top { top } else { x }
+}
+
+pub fn bar_size(n: u64) -> (f64, f64) {
+    let nf = n.to_f64()
+    let gaps = std.f64.max(nf - 1.0, 0.0)
+    let w = PAD * 2.0 + nf * BTN + gaps * ITEM_GAP
+    (w, H)
+}
+
+pub fn swatches_size(n: u64) -> (f64, f64) {
+    let nf = n.to_f64()
+    let gaps = std.f64.max(nf - 1.0, 0.0)
+    (PAD * 2.0 + nf * SWATCH + gaps * SWATCH_GAP, SWATCH + PAD * 2.0)
+}
+
+/// Centre of button `index` on a bar drawn at `bar`.
+pub fn item_center_x(bar: core.geom.Rect, index: u64) -> f64 {
+    bar.x.to_f64() + PAD + index.to_f64() * (BTN + ITEM_GAP) + BTN / 2.0
+}
+
+/// Bounding rect of button `index` on a bar drawn at `bar` (scaled uniformly
+/// if `bar.w` differs from `bar_size(count).0`, e.g., at non-100% DPI).
+pub fn item_rect(bar: core.geom.Rect, index: u64, count: u64) -> core.geom.Rect {
+    let base_w = bar_size(count).0
+    let s = if base_w > 0.0 { bar.w.to_f64() / base_w } else { 1.0 }
+    let x = bar.x.to_f64() + (PAD + index.to_f64() * (BTN + ITEM_GAP)) * s
+    let y = bar.y.to_f64() + PAD * s
+    let side = BTN * s
+    core.geom.Rect { x: x.to_f32(), y: y.to_f32(), w: side.to_f32(), h: side.to_f32() }
+}
+
+/// Prefer below the selection; flip above if it would leave `monitor`; clamp inside.
+pub fn place_toolbar(
+    selection: core.geom.Rect,
+    toolbar_width: f64,
+    toolbar_height: f64,
+    monitor: core.geom.Rect,
+    gap: f64,
+) -> core.geom.Point {
+    let sx = selection.x.to_f64()
+    let sy = selection.y.to_f64()
+    let sw = selection.w.to_f64()
+    let sh = selection.h.to_f64()
+    let mx = monitor.x.to_f64()
+    let my = monitor.y.to_f64()
+    let mw = monitor.w.to_f64()
+    let mh = monitor.h.to_f64()
+
+    let x = sx + sw / 2.0 - toolbar_width / 2.0
+    let below = sy + sh + gap
+    let above = sy - gap - toolbar_height
+    let y = if below + toolbar_height <= my + mh { below } else { above }
+    let max_x = std.f64.max(mx + mw - toolbar_width, mx)
+    let max_y = std.f64.max(my + mh - toolbar_height, my)
+    core.geom.Point {
+        x: clamp_f64(x, mx, max_x).to_f32(),
+        y: clamp_f64(y, my, max_y).to_f32(),
+    }
+}
+
+/// The colour popup hangs above the bar, centred on its button. It flips below
+/// only when there is no room above.
+pub fn place_swatches(
+    button_center_x: f64,
+    bar: core.geom.Rect,
+    popup_width: f64,
+    popup_height: f64,
+    monitor: core.geom.Rect,
+    gap: f64,
+) -> core.geom.Point {
+    let mx = monitor.x.to_f64()
+    let my = monitor.y.to_f64()
+    let mw = monitor.w.to_f64()
+    let by = bar.y.to_f64()
+    let bh = bar.h.to_f64()
+
+    let max_x = std.f64.max(mx + mw - popup_width, mx)
+    let x = clamp_f64(button_center_x - popup_width / 2.0, mx, max_x)
+    let above = by - gap - popup_height
+    let y = if above >= my { above } else { by + bh + gap }
+    core.geom.Point { x: x.to_f32(), y: y.to_f32() }
+}
+
+/// Where the OCR/translate panel's vertical edge anchors.
+@derive(Copy, Eq, Show)
+pub enum PanelY {
+    /// Top edge at `bar.bottom + gap`.
+    BelowBar
+    /// Bottom edge at `bar.y - gap`.
+    AboveBar
+    /// Explicit top edge (beside the selection).
+    Top { y: f64 }
+}
+
+/// Where the OCR/translate panel goes relative to the toolbar.
+@derive(Copy, Eq, Show)
+pub struct PanelPlacement {
+    pub x: f64
+    pub y: editor.toolbar.PanelY
+    pub body_max_h: f64
+}
+
+/// Places the OCR/translate panel on the monitor and, whenever possible, off
+/// the selection (toolbar side -> right of selection -> left of selection ->
+/// roomier side of toolbar). Exact parity with Rust `toolbar.rs::place_panel`.
+pub fn place_panel(
+    bar: core.geom.Rect,
+    selection: core.geom.Rect,
+    panel_w: f64,
+    chrome: f64,
+    body_min: f64,
+    body_max: f64,
+    monitor: core.geom.Rect,
+    gap: f64,
+    margin: f64,
+) -> editor.toolbar.PanelPlacement {
+    let bx = bar.x.to_f64()
+    let by = bar.y.to_f64()
+    let bh = bar.h.to_f64()
+    let sx = selection.x.to_f64()
+    let sy = selection.y.to_f64()
+    let sw = selection.w.to_f64()
+    let sh = selection.h.to_f64()
+    let mon_l = monitor.x.to_f64() + margin
+    let mon_t = monitor.y.to_f64() + margin
+    let mon_r = monitor.x.to_f64() + monitor.w.to_f64() - margin
+    let mon_b = monitor.y.to_f64() + monitor.h.to_f64() - margin
+
+    let max_px = std.f64.max(mon_r - panel_w, mon_l)
+    let bar_x_clamped = clamp_f64(bx, mon_l, max_px)
+
+    let room_below = mon_b - (by + bh + gap)
+    let room_above = by - gap - mon_t
+    let bar_below_sel = by + bh / 2.0 >= sy + sh / 2.0
+    let need = chrome + body_min
+
+    if bar_below_sel && room_below >= need {
+        return editor.toolbar.PanelPlacement {
+            x: bar_x_clamped,
+            y: .BelowBar,
+            body_max_h: clamp_f64(room_below - chrome, body_min, body_max),
+        }
+    }
+    if !bar_below_sel && room_above >= need {
+        return editor.toolbar.PanelPlacement {
+            x: bar_x_clamped,
+            y: .AboveBar,
+            body_max_h: clamp_f64(room_above - chrome, body_min, body_max),
+        }
+    }
+
+    let right_x = sx + sw + gap
+    let left_x = sx - gap - panel_w
+    let top = std.f64.max(sy, mon_t)
+    let vroom = std.f64.min(sy + sh, mon_b) - top
+    if vroom >= need {
+        if right_x + panel_w <= mon_r {
+            return editor.toolbar.PanelPlacement {
+                x: right_x,
+                y: .Top { y: top },
+                body_max_h: clamp_f64(vroom - chrome, body_min, body_max),
+            }
+        }
+        if left_x >= mon_l {
+            return editor.toolbar.PanelPlacement {
+                x: left_x,
+                y: .Top { y: top },
+                body_max_h: clamp_f64(vroom - chrome, body_min, body_max),
+            }
+        }
+    }
+
+    if room_below >= room_above {
+        editor.toolbar.PanelPlacement {
+            x: bar_x_clamped,
+            y: .BelowBar,
+            body_max_h: clamp_f64(room_below - chrome, body_min, body_max),
+        }
+    } else {
+        editor.toolbar.PanelPlacement {
+            x: bar_x_clamped,
+            y: .AboveBar,
+            body_max_h: clamp_f64(room_above - chrome, body_min, body_max),
+        }
+    }
+}
+
+// --- Hit-testing ---
+
+priv fn rect_contains_pt(r: core.geom.Rect, p: core.geom.Point) -> bool {
+    p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h
+}
+
+/// Mirror the rendered layout: `PAD`, then one `BTN` every `BTN + ITEM_GAP`.
+/// Returns the hit button index in `0..count`, or `.None` on padding/gaps/outside.
+pub fn toolbar_index_at(p: core.geom.Point, geom: core.geom.Rect, count: u64) -> Option<u64> {
+    if count == 0u64 || !rect_contains_pt(geom, p) {
+        return .None
+    }
+    let s = geom.w.to_f64() / bar_size(count).0
+    let pitch = (BTN + ITEM_GAP) * s
+    if pitch <= 0.0 {
+        return .None
+    }
+    let rel = p.x.to_f64() - geom.x.to_f64() - PAD * s
+    if rel < 0.0 {
+        return .None
+    }
+    let idx_f = std.f64.floor(rel / pitch)
+    if rel - idx_f * pitch > BTN * s {
+        return .None
+    }
+    let idx = idx_f.to_u64()
+    if idx >= count {
+        return .None
+    }
+    .Some(idx)
+}
+
+/// Returns the item ID at pointer `p` inside toolbar rect `geom`.
+pub fn toolbar_item_at(p: core.geom.Point, geom: core.geom.Rect, items: [str]) -> Option<str> {
+    let .Some(idx) = toolbar_index_at(p, geom, items.len()) else {
+        return .None
+    }
+    .Some(items[idx].clone())
+}
+
+/// Hit-test a swatch inside the colour popup rect `popup`.
+pub fn swatch_index_at(p: core.geom.Point, popup: core.geom.Rect, count: u64) -> Option<u64> {
+    if count == 0u64 || !rect_contains_pt(popup, p) {
+        return .None
+    }
+    let s = popup.w.to_f64() / swatches_size(count).0
+    let pitch = (SWATCH + SWATCH_GAP) * s
+    if pitch <= 0.0 {
+        return .None
+    }
+    let rel_x = p.x.to_f64() - popup.x.to_f64() - PAD * s
+    let rel_y = p.y.to_f64() - popup.y.to_f64() - PAD * s
+    if rel_x < 0.0 || rel_y < 0.0 || rel_y > SWATCH * s {
+        return .None
+    }
+    let idx_f = std.f64.floor(rel_x / pitch)
+    if rel_x - idx_f * pitch > SWATCH * s {
+        return .None
+    }
+    let idx = idx_f.to_u64()
+    if idx >= count {
+        return .None
+    }
+    .Some(idx)
+}
+
+// --- 12-item PinToolbar layout (matching crates/zshot/src/pin_edit.rs) ---
+
+@derive(Copy, Eq, Show)
+pub struct PinToolbarLayout {
+    pub win_w: f64
+    pub win_h: f64
+    pub bar_x: f64
+    pub bar_y: f64
+    pub bar_w: f64
+    pub bar_h: f64
+    pub swatch_w: f64
+    pub swatch_h: f64
+}
+
+/// Logical layout of the non-activating PinToolbar window: swatch row above,
+/// `ANCHOR_GAP`, then the bar.
+pub fn pin_toolbar_layout(n: u64) -> editor.toolbar.PinToolbarLayout {
+    let (bw, bh) = bar_size(n)
+    let (sw, sh) = swatches_size(editor.theme.SWATCH_COUNT)
+    let w = std.f64.max(bw, sw)
+    let bar_y = sh + ANCHOR_GAP
+    editor.toolbar.PinToolbarLayout {
+        win_w: w,
+        win_h: bar_y + bh,
+        bar_x: (w - bw) / 2.0,
+        bar_y,
+        bar_w: bw,
+        bar_h: bh,
+        swatch_w: sw,
+        swatch_h: sh,
+    }
+}
+
+/// Top-left logical origin of the colour swatches row inside a PinToolbar window.
+pub fn pin_swatches_origin(lay: editor.toolbar.PinToolbarLayout, color_index: u64) -> core.geom.Point {
+    let bar = core.geom.Rect {
+        x: lay.bar_x.to_f32(),
+        y: lay.bar_y.to_f32(),
+        w: lay.bar_w.to_f32(),
+        h: lay.bar_h.to_f32(),
+    }
+    let cx = item_center_x(bar, color_index)
+    let max_x = std.f64.max(lay.win_w - lay.swatch_w, 0.0)
+    let x = clamp_f64(cx - lay.swatch_w / 2.0, 0.0, max_x)
+    core.geom.Point { x: x.to_f32(), y: 0.0 }
+}
+
+/// Physical pixel placement of the PinToolbar window below/above a pin group's bounding box.
+pub fn place_pin_toolbar(
+    group_bbox: core.geom.IRect,
+    visible_count: u64,
+    scale: f64,
+    monitor: core.geom.Rect,
+) -> core.geom.IRect {
+    let s = std.f64.max(scale, 0.01)
+    let lay = pin_toolbar_layout(visible_count)
+    let sel = core.geom.Rect {
+        x: group_bbox.x.to_f32(),
+        y: group_bbox.y.to_f32(),
+        w: group_bbox.w.to_f32(),
+        h: group_bbox.h.to_f32(),
+    }
+    let pos = place_toolbar(sel, lay.win_w * s, lay.win_h * s, monitor, ANCHOR_GAP * s)
+    core.geom.IRect {
+        x: std.f64.round(pos.x.to_f64()).to_i32(),
+        y: std.f64.round(pos.y.to_f64()).to_i32(),
+        w: std.f64.round(lay.win_w * s).to_i32(),
+        h: std.f64.round(lay.win_h * s).to_i32(),
+    }
+}
+
+// --- Tests (ported from crates/zshot/src/overlay/toolbar.rs + hit-test + PinToolbar) ---
+
+priv fn mk_rect(x: f32, y: f32, w: f32, h: f32) -> core.geom.Rect {
+    core.geom.Rect { x, y, w, h }
+}
+
+test "toolbar visibility invariant" {
+    assert editor.toolbar.is_always_visible(.Complete)
+    assert editor.toolbar.is_always_visible(.Cancel)
+    assert !editor.toolbar.is_always_visible(.Mosaic)
+    assert editor.toolbar.PHASE1_ITEMS.len() == 17u64
+    assert editor.toolbar.CUSTOMIZABLE.len() == 18u64
+    assert editor.toolbar.PIN_ITEMS.len() == 12u64
+}
+
+test "complete and cancel are always visible" {
+    let hidden: Vec<str> = [editor.toolbar.COMPLETE, editor.toolbar.CANCEL, editor.toolbar.SAVE]
+    assert editor.toolbar.is_visible(editor.toolbar.COMPLETE, hidden.view_of())
+    assert editor.toolbar.is_visible(editor.toolbar.CANCEL, hidden.view_of())
+    assert !editor.toolbar.is_visible(editor.toolbar.SAVE, hidden.view_of())
+}
+
+test "copy is never on the bar" {
+    let def_hidden: Vec<str> = [
+        editor.toolbar.ELLIPSE,
+        editor.toolbar.TEXT,
+        editor.toolbar.NUMBER,
+        editor.toolbar.REDO,
+    ]
+    let empty: Vec<str> = []
+    assert !editor.toolbar.is_visible(editor.toolbar.COPY, def_hidden.view_of())
+    assert !editor.toolbar.is_visible(editor.toolbar.COPY, empty.view_of())
+}
+
+test "an empty list hides nothing" {
+    let empty: Vec<str> = []
+    for i in 0u64..17u64 {
+        assert editor.toolbar.is_visible(editor.toolbar.PHASE1_ITEMS[i], empty.view_of())
+    }
+    assert editor.toolbar.visible_phase1_items(empty.view_of()).len() == 17u64
+    assert editor.toolbar.visible_pin_items(empty.view_of()).len() == 12u64
+}
+
+test "default hidden matches csharp" {
+    let hidden: Vec<str> = [
+        editor.toolbar.ELLIPSE,
+        editor.toolbar.TEXT,
+        editor.toolbar.NUMBER,
+        editor.toolbar.REDO,
+    ]
+    assert !editor.toolbar.is_visible(editor.toolbar.ELLIPSE, hidden.view_of())
+    assert !editor.toolbar.is_visible(editor.toolbar.TEXT, hidden.view_of())
+    assert !editor.toolbar.is_visible(editor.toolbar.NUMBER, hidden.view_of())
+    assert !editor.toolbar.is_visible(editor.toolbar.REDO, hidden.view_of())
+    assert editor.toolbar.is_visible(editor.toolbar.COLOR, hidden.view_of())
+    assert editor.toolbar.is_visible(editor.toolbar.SELECT, hidden.view_of())
+    assert editor.toolbar.is_visible(editor.toolbar.RECT, hidden.view_of())
+    assert editor.toolbar.is_visible(editor.toolbar.UNDO, hidden.view_of())
+    assert editor.toolbar.is_visible(editor.toolbar.SAVE, hidden.view_of())
+}
+
+test "toolbar prefers below selection" {
+    let pos = editor.toolbar.place_toolbar(
+        mk_rect(100.0, 80.0, 200.0, 120.0),
+        200.0,
+        40.0,
+        mk_rect(0.0, 0.0, 1920.0, 1080.0),
+        8.0,
+    )
+    assert pos.x == 100.0
+    assert pos.y == 208.0
+}
+
+test "toolbar flips above when below does not fit" {
+    let pos = editor.toolbar.place_toolbar(
+        mk_rect(100.0, 1000.0, 200.0, 60.0),
+        400.0,
+        40.0,
+        mk_rect(0.0, 0.0, 1920.0, 1080.0),
+        8.0,
+    )
+    assert pos.y == 1000.0 - 8.0 - 40.0
+}
+
+test "toolbar clamps into monitor" {
+    let pos = editor.toolbar.place_toolbar(
+        mk_rect(10.0, 10.0, 40.0, 20.0),
+        400.0,
+        40.0,
+        mk_rect(0.0, 0.0, 500.0, 80.0),
+        8.0,
+    )
+    assert pos.x >= 0.0
+    assert pos.x + 400.0 <= 500.0
+    assert pos.y >= 0.0
+    assert pos.y + 40.0 <= 80.0
+}
+
+test "panel prefers below toolbar" {
+    let p = editor.toolbar.place_panel(
+        mk_rect(100.0, 208.0, 538.0, 44.0),
+        mk_rect(100.0, 80.0, 200.0, 120.0),
+        320.0,
+        80.0,
+        48.0,
+        260.0,
+        mk_rect(0.0, 0.0, 1920.0, 1080.0),
+        8.0,
+        4.0,
+    )
+    assert p.y is .BelowBar
+    assert p.x == 100.0
+    assert p.body_max_h == 260.0
+}
+
+test "panel keeps toolbar side instead of roomier side" {
+    let p = editor.toolbar.place_panel(
+        mk_rect(100.0, 148.0, 538.0, 44.0),
+        mk_rect(100.0, 200.0, 800.0, 800.0),
+        320.0,
+        80.0,
+        48.0,
+        260.0,
+        mk_rect(0.0, 0.0, 1920.0, 1080.0),
+        8.0,
+        4.0,
+    )
+    assert p.y is .AboveBar
+    assert p.body_max_h == 56.0
+}
+
+test "panel moves beside selection when no vertical room" {
+    let p = editor.toolbar.place_panel(
+        mk_rect(100.0, 8.0, 538.0, 44.0),
+        mk_rect(100.0, 60.0, 800.0, 980.0),
+        320.0,
+        80.0,
+        48.0,
+        260.0,
+        mk_rect(0.0, 0.0, 1920.0, 1080.0),
+        8.0,
+        4.0,
+    )
+    assert p.y == .Top { y: 60.0 }
+    assert p.x == 100.0 + 800.0 + 8.0
+    assert p.body_max_h == 260.0
+}
+
+test "panel beside falls back to the left" {
+    let p = editor.toolbar.place_panel(
+        mk_rect(100.0, 8.0, 538.0, 44.0),
+        mk_rect(1500.0, 60.0, 380.0, 980.0),
+        320.0,
+        80.0,
+        48.0,
+        260.0,
+        mk_rect(0.0, 0.0, 1920.0, 1080.0),
+        8.0,
+        4.0,
+    )
+    assert p.y is .Top { .. }
+    assert p.x == 1500.0 - 8.0 - 320.0
+}
+
+test "panel overlaps only when selection fills the monitor" {
+    let p = editor.toolbar.place_panel(
+        mk_rect(100.0, 1032.0, 538.0, 44.0),
+        mk_rect(0.0, 0.0, 1920.0, 1080.0),
+        320.0,
+        80.0,
+        48.0,
+        260.0,
+        mk_rect(0.0, 0.0, 1920.0, 1080.0),
+        8.0,
+        4.0,
+    )
+    assert p.y is .AboveBar
+    assert p.body_max_h == 260.0
+}
+
+test "panel shrinks body to fit" {
+    let p = editor.toolbar.place_panel(
+        mk_rect(100.0, 182.0, 462.0, 44.0),
+        mk_rect(100.0, 20.0, 800.0, 150.0),
+        320.0,
+        80.0,
+        48.0,
+        260.0,
+        mk_rect(0.0, 0.0, 1920.0, 400.0),
+        8.0,
+        4.0,
+    )
+    assert p.y is .BelowBar
+    assert p.body_max_h == 82.0
+}
+
+test "panel clamps into monitor" {
+    let p = editor.toolbar.place_panel(
+        mk_rect(1218.0, 208.0, 82.0, 44.0),
+        mk_rect(900.0, 80.0, 200.0, 120.0),
+        320.0,
+        80.0,
+        48.0,
+        260.0,
+        mk_rect(800.0, 0.0, 500.0, 1080.0),
+        8.0,
+        4.0,
+    )
+    assert p.y is .BelowBar
+    assert p.x == 976.0
+    assert p.x >= 804.0
+    assert p.x + 320.0 <= 1296.0
+}
+
+test "bar size matches phase1 layout" {
+    assert editor.toolbar.bar_size(12u64) == (462.0, 44.0)
+    assert editor.toolbar.bar_size(1u64) == (44.0, 44.0)
+    assert editor.toolbar.bar_size(0u64) == (8.0, 44.0)
+}
+
+test "every phase1 item has an icon except color swatch" {
+    for i in 0u64..17u64 {
+        let id = editor.toolbar.PHASE1_ITEMS[i]
+        assert editor.toolbar.icon_path(id).is_some() == (id != editor.toolbar.COLOR)
+        assert editor.toolbar.icon_id(id).is_some() == (id != editor.toolbar.COLOR)
+    }
+}
+
+test "every phase1 item has a label" {
+    for i in 0u64..17u64 {
+        let id = editor.toolbar.PHASE1_ITEMS[i]
+        assert !editor.toolbar.label(id).is_empty()
+    }
+}
+
+test "swatches hang above bar centered on button" {
+    let mon = mk_rect(0.0, 0.0, 1920.0, 1080.0)
+    let bw = editor.toolbar.bar_size(15u64).0
+    let bar = mk_rect(500.0, 600.0, bw.to_f32(), editor.toolbar.H.to_f32())
+    let (w, h) = editor.toolbar.swatches_size(8u64)
+    let cx = editor.toolbar.item_center_x(bar, 6u64)
+    let p = editor.toolbar.place_swatches(cx, bar, w, h, mon, editor.toolbar.ANCHOR_GAP)
+    assert std.f64.abs(p.x.to_f64() - (cx - w / 2.0)) < 0.01
+    assert std.f64.abs(p.y.to_f64() - (bar.y.to_f64() - editor.toolbar.ANCHOR_GAP - h)) < 0.01
+}
+
+test "swatches flip below when no room above" {
+    let mon = mk_rect(0.0, 0.0, 1920.0, 1080.0)
+    let bw = editor.toolbar.bar_size(15u64).0
+    let bar = mk_rect(500.0, 0.0, bw.to_f32(), editor.toolbar.H.to_f32())
+    let (w, h) = editor.toolbar.swatches_size(8u64)
+    let p = editor.toolbar.place_swatches(
+        editor.toolbar.item_center_x(bar, 6u64),
+        bar,
+        w,
+        h,
+        mon,
+        editor.toolbar.ANCHOR_GAP,
+    )
+    assert std.f64.abs(p.y.to_f64() - (bar.y.to_f64() + bar.h.to_f64() + editor.toolbar.ANCHOR_GAP)) < 0.01
+}
+
+test "swatches stay inside monitor horizontally" {
+    let mon = mk_rect(0.0, 0.0, 1920.0, 1080.0)
+    let bw = editor.toolbar.bar_size(15u64).0
+    let bar = mk_rect(1800.0, 600.0, bw.to_f32(), editor.toolbar.H.to_f32())
+    let (w, h) = editor.toolbar.swatches_size(8u64)
+    let right = editor.toolbar.place_swatches(1915.0, bar, w, h, mon, editor.toolbar.ANCHOR_GAP)
+    assert std.f64.abs(right.x.to_f64() - (mon.w.to_f64() - w)) < 0.01
+    let left = editor.toolbar.place_swatches(5.0, bar, w, h, mon, editor.toolbar.ANCHOR_GAP)
+    assert left.x == mon.x
+}
+
+test "toolbar and swatch button hit-testing respects padding and gaps" {
+    let items: Vec<str> = [editor.toolbar.SELECT, editor.toolbar.COMPLETE, editor.toolbar.CANCEL]
+    let (bw, bh) = editor.toolbar.bar_size(3u64)
+    let geom = mk_rect(100.0, 200.0, bw.to_f32(), bh.to_f32())
+    // Left padding (100..104) is a miss.
+    assert editor.toolbar.toolbar_item_at(core.geom.Point { x: 102.0, y: 220.0 }, geom, items.view_of()).is_none()
+    // First item: 104..140
+    assert editor.toolbar.toolbar_item_at(core.geom.Point { x: 120.0, y: 220.0 }, geom, items.view_of()) == .Some(editor.toolbar.SELECT)
+    // Gap between 0 and 1: 140..142
+    assert editor.toolbar.toolbar_item_at(core.geom.Point { x: 141.0, y: 220.0 }, geom, items.view_of()).is_none()
+    // Second item: 142..178
+    assert editor.toolbar.toolbar_item_at(core.geom.Point { x: 160.0, y: 220.0 }, geom, items.view_of()) == .Some(editor.toolbar.COMPLETE)
+    // Third item: 180..216
+    assert editor.toolbar.toolbar_item_at(core.geom.Point { x: 200.0, y: 220.0 }, geom, items.view_of()) == .Some(editor.toolbar.CANCEL)
+    // Outside
+    assert editor.toolbar.toolbar_item_at(core.geom.Point { x: 50.0, y: 220.0 }, geom, items.view_of()).is_none()
+
+    // Swatch popup hit-test
+    let (sw, sh) = editor.toolbar.swatches_size(8u64)
+    let pop = mk_rect(50.0, 60.0, sw.to_f32(), sh.to_f32())
+    assert editor.toolbar.swatch_index_at(core.geom.Point { x: 52.0, y: 70.0 }, pop, 8u64).is_none()
+    assert editor.toolbar.swatch_index_at(core.geom.Point { x: 60.0, y: 70.0 }, pop, 8u64) == .Some(0u64)
+    // Gap between swatch 0 (54..76) and swatch 1 (82..104)
+    assert editor.toolbar.swatch_index_at(core.geom.Point { x: 79.0, y: 70.0 }, pop, 8u64).is_none()
+    assert editor.toolbar.swatch_index_at(core.geom.Point { x: 90.0, y: 70.0 }, pop, 8u64) == .Some(1u64)
+}
+
+test "pin toolbar 12-item layout geometry" {
+    let lay = editor.toolbar.pin_toolbar_layout(12u64)
+    assert lay.bar_w == 462.0
+    assert lay.bar_h == 44.0
+    assert lay.win_w == 462.0
+    assert lay.bar_x == 0.0
+    assert lay.bar_y == lay.swatch_h + editor.toolbar.ANCHOR_GAP
+    assert lay.win_h == lay.bar_y + 44.0
+    let sw_org = editor.toolbar.pin_swatches_origin(lay, 6u64)
+    assert sw_org.y == 0.0
+    assert sw_org.x >= 0.0
+    assert sw_org.x.to_f64() + lay.swatch_w <= lay.win_w
+
+    // Narrow 2-item pin toolbar widens window to fit swatches and centers bar.
+    let narrow = editor.toolbar.pin_toolbar_layout(2u64)
+    assert narrow.win_w == narrow.swatch_w
+    assert narrow.bar_x > 0.0
+
+    let placed = editor.toolbar.place_pin_toolbar(
+        core.geom.IRect { x: 200, y: 100, w: 300, h: 200 },
+        12u64,
+        1.0,
+        mk_rect(0.0, 0.0, 1920.0, 1080.0),
+    )
+    assert placed.w == 462
+    assert placed.y == 308
+}

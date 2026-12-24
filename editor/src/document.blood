@@ -1,0 +1,1472 @@
+namespace editor.document
+
+// Annotation document model, 80-deep Undo/Redo/Clear/Delete history, pointer FSM,
+// QQ-style tapered FilledArrow geometry, image-aligned mosaic_cells quantization,
+// IME TextDraft state, and cross-seam GroupEditState helpers.
+// Exact parity with `crates/zshot/src/overlay/{editor,annotate}.rs` and `pin_edit.rs`.
+
+pub const MAX_HISTORY: u64 = 80
+pub const DEFAULT_STROKE_WIDTH: f32 = 4.0
+pub const DEFAULT_MOSAIC_BLOCK: i32 = 16
+/// Physical px; both the overlay draft and the export raster use it.
+pub const TEXT_FONT_SIZE: f32 = 20.0
+priv const MIN_KEEP: f32 = 2.0
+
+@derive(Copy, Eq, Show)
+pub enum Tool {
+    Select
+    Rect
+    Arrow
+    Pen
+    Mosaic
+    Text
+}
+
+pub fn Tool.id(t: editor.document.Tool) -> str {
+    match t {
+        .Select => editor.toolbar.SELECT
+        .Rect => editor.toolbar.RECT
+        .Arrow => editor.toolbar.ARROW
+        .Pen => editor.toolbar.PEN
+        .Mosaic => editor.toolbar.MOSAIC
+        .Text => editor.toolbar.TEXT
+    }
+}
+
+pub fn Tool.from_id(id: str) -> Option<editor.document.Tool> {
+    match id {
+        "select" => .Some(.Select)
+        "rect" => .Some(.Rect)
+        "arrow" => .Some(.Arrow)
+        "pen" => .Some(.Pen)
+        "mosaic" => .Some(.Mosaic)
+        "text" => .Some(.Text)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PressKind {
+    Capture
+    RequestText
+}
+
+@derive(Eq, Show)
+pub enum Shape {
+    Rect
+    Arrow { start: core.geom.Point, end: core.geom.Point, head: f32 }
+    Pen { points: Vec<core.geom.Point> }
+    Mosaic { points: Vec<core.geom.Point>, block_size: i32 }
+    Text { text: str, font_size: f32 }
+}
+
+@derive(Eq, Show)
+pub struct Element {
+    pub id: u64
+    pub bounds: core.geom.Rect
+    pub stroke: u32
+    pub stroke_width: f32
+    pub shape: editor.document.Shape
+}
+
+priv fn rect_contains(r: core.geom.Rect, p: core.geom.Point) -> bool {
+    p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h
+}
+
+/// Shortest Euclidean distance from `(px, py)` to segment `(ax, ay)-(bx, by)`.
+pub fn dist_to_segment_f64(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax
+    let vy = by - ay
+    let len2 = vx * vx + vy * vy
+    if len2 <= std.f64.EPSILON {
+        let dx = px - ax
+        let dy = py - ay
+        return std.f64.sqrt(dx * dx + dy * dy)
+    }
+    let raw_t = ((px - ax) * vx + (py - ay) * vy) / len2
+    let t = if raw_t < 0.0 { 0.0 } else if raw_t > 1.0 { 1.0 } else { raw_t }
+    let qx = ax + t * vx
+    let qy = ay + t * vy
+    let ex = px - qx
+    let ey = py - qy
+    std.f64.sqrt(ex * ex + ey * ey)
+}
+
+pub fn dist_to_segment(p: core.geom.Point, a: core.geom.Point, b: core.geom.Point) -> f64 {
+    dist_to_segment_f64(
+        p.x.to_f64(),
+        p.y.to_f64(),
+        a.x.to_f64(),
+        a.y.to_f64(),
+        b.x.to_f64(),
+        b.y.to_f64(),
+    )
+}
+
+priv fn hit_path(p: core.geom.Point, points: [core.geom.Point], tolerance: f64) -> bool {
+    let n = points.len()
+    if n == 0u64 {
+        return false
+    }
+    if n == 1u64 {
+        return dist_to_segment(p, points[0u64], points[0u64]) <= tolerance
+    }
+    for i in 0u64..(n - 1u64) {
+        if dist_to_segment(p, points[i], points[i + 1u64]) <= tolerance {
+            return true
+        }
+    }
+    false
+}
+
+/// Brush half-width of the mosaic smudge tool: three cells across.
+pub fn mosaic_brush_radius(block: i32) -> f64 {
+    let b = if block < 2 { 2 } else { block }
+    b.to_f64() * 1.5
+}
+
+pub fn Element.move_by(mut el: editor.document.Element, dx: f32, dy: f32) {
+    el.bounds.x += dx
+    el.bounds.y += dy
+    let next_shape = match el.shape {
+        .Arrow { start, end, head } => editor.document.Shape.Arrow {
+            start: core.geom.Point { x: start.x + dx, y: start.y + dy },
+            end: core.geom.Point { x: end.x + dx, y: end.y + dy },
+            head,
+        }
+        .Pen { points } => {
+            let moved: Vec<core.geom.Point> = Vec.with_capacity(points.len())
+            for p in points {
+                moved.push(core.geom.Point { x: p.x + dx, y: p.y + dy })
+            }
+            editor.document.Shape.Pen { points: moved }
+        }
+        .Mosaic { points, block_size } => {
+            let moved: Vec<core.geom.Point> = Vec.with_capacity(points.len())
+            for p in points {
+                moved.push(core.geom.Point { x: p.x + dx, y: p.y + dy })
+            }
+            editor.document.Shape.Mosaic { points: moved, block_size }
+        }
+        .Rect => editor.document.Shape.Rect
+        .Text { text, font_size } => editor.document.Shape.Text { text: text.clone(), font_size }
+    }
+    el.shape = next_shape
+}
+
+pub fn Element.translated(el: editor.document.Element, dx: f32, dy: f32) -> editor.document.Element {
+    let out = el.clone()
+    out.move_by(dx, dy)
+    out
+}
+
+/// Maps the element from one pixel space to another by a uniform scale `k`
+/// about the origin: geometry, stroke width, mosaic block, and font size all follow.
+pub fn Element.scaled(el: editor.document.Element, k: f64) -> editor.document.Element {
+    let bounds = core.geom.Rect {
+        x: (el.bounds.x.to_f64() * k).to_f32(),
+        y: (el.bounds.y.to_f64() * k).to_f32(),
+        w: (el.bounds.w.to_f64() * k).to_f32(),
+        h: (el.bounds.h.to_f64() * k).to_f32(),
+    }
+    let stroke_width = (el.stroke_width.to_f64() * k).to_f32()
+    let shape = match el.shape {
+        .Arrow { start, end, head } => editor.document.Shape.Arrow {
+            start: core.geom.Point {
+                x: (start.x.to_f64() * k).to_f32(),
+                y: (start.y.to_f64() * k).to_f32(),
+            },
+            end: core.geom.Point {
+                x: (end.x.to_f64() * k).to_f32(),
+                y: (end.y.to_f64() * k).to_f32(),
+            },
+            head: (head.to_f64() * k).to_f32(),
+        }
+        .Pen { points } => {
+            let scaled_pts: Vec<core.geom.Point> = Vec.with_capacity(points.len())
+            for p in points {
+                scaled_pts.push(core.geom.Point {
+                    x: (p.x.to_f64() * k).to_f32(),
+                    y: (p.y.to_f64() * k).to_f32(),
+                })
+            }
+            editor.document.Shape.Pen { points: scaled_pts }
+        }
+        .Mosaic { points, block_size } => {
+            let scaled_pts: Vec<core.geom.Point> = Vec.with_capacity(points.len())
+            for p in points {
+                scaled_pts.push(core.geom.Point {
+                    x: (p.x.to_f64() * k).to_f32(),
+                    y: (p.y.to_f64() * k).to_f32(),
+                })
+            }
+            let bs = std.f64.round(block_size.to_f64() * k).to_i32()
+            editor.document.Shape.Mosaic {
+                points: scaled_pts,
+                block_size: if bs < 2 { 2 } else { bs },
+            }
+        }
+        .Text { text, font_size } => editor.document.Shape.Text {
+            text: text.clone(),
+            font_size: (font_size.to_f64() * k).to_f32(),
+        }
+        .Rect => editor.document.Shape.Rect
+    }
+    editor.document.Element {
+        id: el.id,
+        bounds,
+        stroke: el.stroke,
+        stroke_width,
+        shape,
+    }
+}
+
+/// Freehand shapes are worth keeping even when the drag never moved.
+pub fn Element.has_path(el: editor.document.Element) -> bool {
+    el.shape is .Pen { .. } | .Mosaic { .. }
+}
+
+pub fn Element.hit_test(el: editor.document.Element, p: core.geom.Point) -> bool {
+    let tol = std.f64.max(el.stroke_width.to_f64(), 4.0)
+    match el.shape {
+        .Arrow { start, end, .. } => dist_to_segment(p, start, end) <= tol
+        .Pen { points } => hit_path(p, points.view_of(), tol)
+        .Mosaic { points, block_size } => hit_path(p, points.view_of(), mosaic_brush_radius(block_size))
+        .Rect => rect_contains(el.bounds, p)
+        .Text { .. } => rect_contains(el.bounds, p)
+    }
+}
+
+// --- Undo / Redo History ---
+
+priv enum Command {
+    Add { el: editor.document.Element }
+    Remove { el: editor.document.Element, index: u64 }
+    Clear { snapshot: Vec<editor.document.Element> }
+    Move { id: u64, dx: f32, dy: f32 }
+}
+
+pub struct History {
+    priv undo_stack: Vec<editor.document.Command> = []
+    priv redo_stack: Vec<editor.document.Command> = []
+    priv max_depth: u64 = 80
+}
+
+pub fn History.new(max_depth: u64) -> editor.document.History {
+    let depth = if max_depth < 1u64 { 1u64 } else { max_depth }
+    editor.document.History { undo_stack: [], redo_stack: [], max_depth: depth }
+}
+
+pub fn History.can_undo(h: editor.document.History) -> bool {
+    !h.undo_stack.is_empty()
+}
+
+pub fn History.can_redo(h: editor.document.History) -> bool {
+    !h.redo_stack.is_empty()
+}
+
+pub fn History.undo_len(h: editor.document.History) -> u64 {
+    h.undo_stack.len()
+}
+
+pub fn History.redo_len(h: editor.document.History) -> u64 {
+    h.redo_stack.len()
+}
+
+priv fn apply_cmd(mut doc: Vec<editor.document.Element>, cmd: editor.document.Command, is_undo: bool) {
+    match cmd {
+        .Add { el } => {
+            if is_undo {
+                let target_id = el.id
+                doc.retain { e => e.id != target_id }
+            } else {
+                let target_id = el.id
+                let exists = doc.any { e => e.id == target_id }
+                if !exists {
+                    doc.push(el.clone())
+                }
+            }
+        }
+        .Remove { el, index } => {
+            if is_undo {
+                let target_id = el.id
+                let exists = doc.any { e => e.id == target_id }
+                if !exists {
+                    if index >= doc.len() {
+                        doc.push(el.clone())
+                    } else {
+                        try {
+                            doc.insert(index, el.clone())?
+                        } catch {
+                            std.NotFound { .. } => doc.push(el.clone())
+                        }
+                    }
+                }
+            } else {
+                let target_id = el.id
+                doc.retain { e => e.id != target_id }
+            }
+        }
+        .Clear { snapshot } => {
+            if is_undo {
+                doc = snapshot.clone()
+            } else {
+                doc.clear()
+            }
+        }
+        .Move { id, dx, dy } => {
+            let mx = if is_undo { -dx } else { dx }
+            let my = if is_undo { -dy } else { dy }
+            for e in mut doc {
+                if e.id == id {
+                    e.move_by(mx, my)
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn history_execute(
+    mut h: editor.document.History,
+    mut doc: Vec<editor.document.Element>,
+    move cmd: editor.document.Command,
+) {
+    apply_cmd(mut doc, cmd, false)
+    h.undo_stack.push(move cmd)
+    if h.undo_stack.len() > h.max_depth {
+        let _ = h.undo_stack.try_remove(0u64)
+    }
+    h.redo_stack.clear()
+}
+
+pub fn History.undo(mut h: editor.document.History, mut doc: Vec<editor.document.Element>) -> bool {
+    let .Some(cmd) = h.undo_stack.try_pop() else {
+        return false
+    }
+    apply_cmd(mut doc, cmd, true)
+    h.redo_stack.push(move cmd)
+    true
+}
+
+pub fn History.redo(mut h: editor.document.History, mut doc: Vec<editor.document.Element>) -> bool {
+    let .Some(cmd) = h.redo_stack.try_pop() else {
+        return false
+    }
+    apply_cmd(mut doc, cmd, false)
+    h.undo_stack.push(move cmd)
+    true
+}
+
+// --- Annotation Session FSM ---
+
+pub struct Session {
+    pub tool: editor.document.Tool = .Select
+    pub stroke_width: f32 = 4.0
+    pub stroke_argb: u32 = editor.theme.DEFAULT_STROKE_ARGB
+    pub mosaic_block: u32 = 16
+    pub elements: Vec<editor.document.Element> = []
+    pub history: editor.document.History = editor.document.History {}
+    pub draft: Option<editor.document.Element> = .None
+    pub selected_id: Option<u64> = .None
+    priv next_id: u64 = 1
+    priv press: core.geom.Point = core.geom.Point {}
+    priv dragging: bool = false
+    priv move_dx: f32 = 0.0
+    priv move_dy: f32 = 0.0
+}
+
+pub fn Session.new() -> editor.document.Session {
+    editor.document.Session {}
+}
+
+pub fn Session.with_defaults(
+    stroke_argb: u32,
+    stroke_width: f32,
+    mosaic_block: u32,
+) -> editor.document.Session {
+    let sw = if stroke_width < 1.0 { 1.0 } else if stroke_width > 32.0 { 32.0 } else { stroke_width }
+    let mb = if mosaic_block < 2u32 { 2u32 } else if mosaic_block > 64u32 { 64u32 } else { mosaic_block }
+    editor.document.Session {
+        stroke_argb,
+        stroke_width: sw,
+        mosaic_block: mb,
+    }
+}
+
+pub fn Session.is_dragging(s: editor.document.Session) -> bool {
+    s.dragging
+}
+
+/// Returns all committed elements followed by the active draft (if any).
+pub fn Session.visible(s: editor.document.Session) -> Vec<editor.document.Element> {
+    let extra: u64 = if s.draft.is_some() { 1u64 } else { 0u64 }
+    let out: Vec<editor.document.Element> = Vec.with_capacity(s.elements.len() + extra)
+    for e in s.elements {
+        out.push(e.clone())
+    }
+    if s.draft is .Some(d) {
+        out.push(d.clone())
+    }
+    out
+}
+
+priv fn alloc_id(mut s: editor.document.Session) -> u64 {
+    let id = s.next_id
+    s.next_id += 1u64
+    id
+}
+
+priv fn rect_from_points(a: core.geom.Point, b: core.geom.Point) -> core.geom.Rect {
+    let x = std.f32.min(a.x, b.x)
+    let y = std.f32.min(a.y, b.y)
+    let w = std.f32.max(std.f32.abs(b.x - a.x), 1.0)
+    let h = std.f32.max(std.f32.abs(b.y - a.y), 1.0)
+    core.geom.Rect { x, y, w, h }
+}
+
+priv fn path_bounds(points: [core.geom.Point]) -> core.geom.Rect {
+    if points.len() == 0u64 {
+        return core.geom.Rect {}
+    }
+    let min_x = points[0u64].x
+    let min_y = points[0u64].y
+    let max_x = min_x
+    let max_y = min_y
+    for i in 1u64..points.len() {
+        let p = points[i]
+        if p.x < min_x { min_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.x > max_x { max_x = p.x }
+        if p.y > max_y { max_y = p.y }
+    }
+    core.geom.Rect {
+        x: min_x,
+        y: min_y,
+        w: std.f32.max(max_x - min_x, 1.0),
+        h: std.f32.max(max_y - min_y, 1.0),
+    }
+}
+
+priv fn create_draft(mut s: editor.document.Session, pt: core.geom.Point) -> editor.document.Element {
+    let id = alloc_id(mut s)
+    let bounds = core.geom.Rect { x: pt.x, y: pt.y, w: 1.0, h: 1.0 }
+    let shape = match s.tool {
+        .Arrow => editor.document.Shape.Arrow { start: pt, end: pt, head: 12.0 }
+        .Pen => editor.document.Shape.Pen { points: [pt] }
+        .Mosaic => editor.document.Shape.Mosaic {
+            points: [pt],
+            block_size: s.mosaic_block.to_i32(),
+        }
+        _ => editor.document.Shape.Rect
+    }
+    editor.document.Element {
+        id,
+        bounds,
+        stroke: s.stroke_argb,
+        stroke_width: s.stroke_width,
+        shape,
+    }
+}
+
+priv fn update_draft(mut draft: editor.document.Element, start: core.geom.Point, current: core.geom.Point) {
+    match draft.shape {
+        .Arrow { start: ast, head, .. } => {
+            draft.shape = .Arrow { start: ast, end: current, head }
+            draft.bounds = rect_from_points(start, current)
+        }
+        .Pen { points } => {
+            let next_pts = points.clone()
+            next_pts.push(current)
+            draft.bounds = path_bounds(next_pts.view_of())
+            draft.shape = .Pen { points: next_pts }
+        }
+        .Mosaic { points, block_size } => {
+            let next_pts = points.clone()
+            next_pts.push(current)
+            draft.bounds = path_bounds(next_pts.view_of())
+            draft.shape = .Mosaic { points: next_pts, block_size }
+        }
+        _ => {
+            draft.bounds = rect_from_points(start, current)
+        }
+    }
+}
+
+pub fn Session.pointer_pressed(mut s: editor.document.Session, pt: core.geom.Point) -> editor.document.PressKind {
+    s.press = pt
+    s.dragging = true
+    s.move_dx = 0.0
+    s.move_dy = 0.0
+    if s.tool is .Select {
+        let hit: Option<u64> = .None
+        let n = s.elements.len()
+        loop (i: u64 = n) {
+            if i == 0u64 {
+                break
+            }
+            let idx = i - 1u64
+            if s.elements[idx].hit_test(pt) {
+                hit = .Some(s.elements[idx].id)
+                break
+            }
+            continue(idx)
+        }
+        s.selected_id = hit
+        return .Capture
+    }
+    if s.tool is .Text {
+        s.dragging = false
+        return .RequestText
+    }
+    let d = create_draft(mut s, pt)
+    s.draft = .Some(d)
+    .Capture
+}
+
+pub fn Session.pointer_moved(mut s: editor.document.Session, pt: core.geom.Point) {
+    if !s.dragging {
+        return
+    }
+    if s.tool is .Select {
+        if s.selected_id is .Some(id) {
+            let dx = pt.x - s.press.x
+            let dy = pt.y - s.press.y
+            for e in mut s.elements {
+                if e.id == id {
+                    e.move_by(dx, dy)
+                    break
+                }
+            }
+            s.move_dx += dx
+            s.move_dy += dy
+            s.press = pt
+        }
+        return
+    }
+    let start = s.press
+    let taken = std.mem.replace(mut s.draft, .None)
+    if taken is .Some(d) {
+        let updated = d.clone()
+        update_draft(mut updated, start, pt)
+        s.draft = .Some(updated)
+    }
+}
+
+pub fn Session.pointer_released(mut s: editor.document.Session) {
+    if !s.dragging {
+        return
+    }
+    s.dragging = false
+    if s.tool is .Select {
+        if s.selected_id is .Some(id) {
+            if s.move_dx != 0.0 || s.move_dy != 0.0 {
+                let dx = s.move_dx
+                let dy = s.move_dy
+                for e in mut s.elements {
+                    if e.id == id {
+                        e.move_by(-dx, -dy)
+                        break
+                    }
+                }
+                history_execute(mut s.history, mut s.elements, .Move { id, dx, dy })
+            }
+        }
+    }
+    let taken = std.mem.replace(mut s.draft, .None)
+    if taken is .Some(d) {
+        let tiny = d.bounds.w < MIN_KEEP && d.bounds.h < MIN_KEEP && !d.has_path()
+        if !tiny {
+            history_execute(mut s.history, mut s.elements, .Add { el: d.clone() })
+        }
+    }
+}
+
+pub fn Session.add_text(mut s: editor.document.Session, pt: core.geom.Point, text: str) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let chars = std.text.char_count(trimmed).to_f32()
+    let w = std.f32.max(chars * 12.0, 40.0)
+    let id = alloc_id(mut s)
+    let el = editor.document.Element {
+        id,
+        bounds: core.geom.Rect { x: pt.x, y: pt.y, w, h: 28.0 },
+        stroke: s.stroke_argb,
+        stroke_width: s.stroke_width,
+        shape: .Text { text: trimmed, font_size: TEXT_FONT_SIZE },
+    }
+    history_execute(mut s.history, mut s.elements, .Add { el })
+}
+
+/// Deletes an element by ID with full Undo/Redo support.
+pub fn Session.delete_by_id(mut s: editor.document.Session, id: u64) -> bool {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..s.elements.len() {
+        if s.elements[i].id == id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return false
+    }
+    let el = s.elements[idx].clone()
+    history_execute(mut s.history, mut s.elements, .Remove { el, index: idx })
+    if s.selected_id == .Some(id) {
+        s.selected_id = .None
+    }
+    true
+}
+
+/// Deletes the currently selected element (if any) with full Undo/Redo support.
+pub fn Session.delete_selected(mut s: editor.document.Session) -> bool {
+    let .Some(id) = s.selected_id else {
+        return false
+    }
+    s.delete_by_id(id)
+}
+
+pub fn Session.undo(mut s: editor.document.Session) -> bool {
+    s.selected_id = .None
+    s.history.undo(mut s.elements)
+}
+
+pub fn Session.redo(mut s: editor.document.Session) -> bool {
+    s.selected_id = .None
+    s.history.redo(mut s.elements)
+}
+
+pub fn Session.clear(mut s: editor.document.Session) {
+    let snapshot = s.elements.clone()
+    history_execute(mut s.history, mut s.elements, .Clear { snapshot })
+    s.selected_id = .None
+    s.draft = .None
+}
+
+pub fn Session.cancel_draft(mut s: editor.document.Session) {
+    s.draft = .None
+    s.dragging = false
+}
+
+// --- QQ-style FilledArrow geometry & Mosaic grid quantization ---
+
+@derive(Copy, Eq, Show)
+pub struct Triangle {
+    pub a: core.geom.Point
+    pub b: core.geom.Point
+    pub c: core.geom.Point
+}
+
+/// QQ-style annotation arrow: tapered body (point tail -> thick neck) + filled wedge head.
+@derive(Copy, Eq, Show)
+pub struct FilledArrow {
+    pub tail: core.geom.Point
+    pub neck_left: core.geom.Point
+    pub neck_right: core.geom.Point
+    pub left: core.geom.Point
+    pub right: core.geom.Point
+    pub tip: core.geom.Point
+}
+
+priv fn pt_dist(a: core.geom.Point, b: core.geom.Point) -> f64 {
+    let dx = a.x.to_f64() - b.x.to_f64()
+    let dy = a.y.to_f64() - b.y.to_f64()
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+pub fn FilledArrow.triangles(a: editor.document.FilledArrow) -> [editor.document.Triangle; 2] {
+    [
+        editor.document.Triangle { a: a.tail, b: a.neck_left, c: a.neck_right },
+        editor.document.Triangle { a: a.tip, b: a.left, c: a.right },
+    ]
+}
+
+pub fn FilledArrow.neck_width(a: editor.document.FilledArrow) -> f64 {
+    pt_dist(a.neck_left, a.neck_right)
+}
+
+pub fn FilledArrow.head_width(a: editor.document.FilledArrow) -> f64 {
+    pt_dist(a.left, a.right)
+}
+
+pub fn filled_arrow(
+    start: core.geom.Point,
+    end: core.geom.Point,
+    stroke: f64,
+) -> Option<editor.document.FilledArrow> {
+    let sx = start.x.to_f64()
+    let sy = start.y.to_f64()
+    let dx = end.x.to_f64() - sx
+    let dy = end.y.to_f64() - sy
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 4.0 {
+        return .None
+    }
+    let ux = dx / len
+    let uy = dy / len
+    let px = -uy
+    let py = ux
+    let st = std.f64.max(stroke, 1.0)
+    let neck_half = std.f64.min(std.f64.max(st * 1.6 + 1.5, 4.0), len * 0.12)
+    let head_half = neck_half * 1.85
+    let hl0 = std.f64.min(neck_half * 2.4, len * 0.28)
+    let head_len = std.f64.max(hl0, std.f64.min(10.0, len * 0.45))
+    let neck_at = std.f64.max(len - head_len, 0.0)
+
+    let nl = core.geom.Point {
+        x: (sx + ux * neck_at + px * neck_half).to_f32(),
+        y: (sy + uy * neck_at + py * neck_half).to_f32(),
+    }
+    let nr = core.geom.Point {
+        x: (sx + ux * neck_at - px * neck_half).to_f32(),
+        y: (sy + uy * neck_at - py * neck_half).to_f32(),
+    }
+    let l = core.geom.Point {
+        x: (sx + ux * neck_at + px * head_half).to_f32(),
+        y: (sy + uy * neck_at + py * head_half).to_f32(),
+    }
+    let r = core.geom.Point {
+        x: (sx + ux * neck_at - px * head_half).to_f32(),
+        y: (sy + uy * neck_at - py * head_half).to_f32(),
+    }
+    .Some(editor.document.FilledArrow {
+        tail: start,
+        neck_left: nl,
+        neck_right: nr,
+        left: l,
+        right: r,
+        tip: end,
+    })
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CellCoord {
+    pub gx: i32
+    pub gy: i32
+}
+
+/// Grid cells the smudge path covers, as `(gx, gy)` indices into the image-wide
+/// grid (deduplicated across segments, order preserved).
+pub fn mosaic_cells(points: [core.geom.Point], block: i32) -> Vec<editor.document.CellCoord> {
+    let b = if block < 2 { 2 } else { block }
+    let bf = b.to_f64()
+    let r = mosaic_brush_radius(b)
+    let n = points.len()
+    if n == 0u64 {
+        return []
+    }
+    let cells: Vec<editor.document.CellCoord> = []
+    let seen: Set<editor.document.CellCoord> = Set.new()
+    let seg_count = if n == 1u64 { 1u64 } else { n - 1u64 }
+    for si in 0u64..seg_count {
+        let a = points[si]
+        let bp = if n == 1u64 { a } else { points[si + 1u64] }
+        let ax = a.x.to_f64()
+        let ay = a.y.to_f64()
+        let bx = bp.x.to_f64()
+        let by = bp.y.to_f64()
+        let x0 = std.f64.floor((std.f64.min(ax, bx) - r) / bf).to_i32()
+        let x1 = std.f64.floor((std.f64.max(ax, bx) + r) / bf).to_i32()
+        let y0 = std.f64.floor((std.f64.min(ay, by) - r) / bf).to_i32()
+        let y1 = std.f64.floor((std.f64.max(ay, by) + r) / bf).to_i32()
+        for gy in y0..=y1 {
+            let cy = (gy.to_f64() + 0.5) * bf
+            for gx in x0..=x1 {
+                let cx = (gx.to_f64() + 0.5) * bf
+                if dist_to_segment_f64(cx, cy, ax, ay, bx, by) <= r {
+                    let coord = editor.document.CellCoord { gx, gy }
+                    if seen.insert(coord) {
+                        cells.push(coord)
+                    }
+                }
+            }
+        }
+    }
+    cells
+}
+
+// --- IME TextDraft state (exact parity with crates/zshot/src/overlay/annotate.rs) ---
+
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+pub struct TextDraft {
+    /// Edit-space origin of the text.
+    pub pt: core.geom.Point = core.geom.Point {}
+    pub buf: str = ""
+    /// Byte range of the active IME composition (未上屏) text inside `buf`.
+    pub marked: Option<editor.document.ByteRange> = .None
+}
+
+pub fn TextDraft.new(pt: core.geom.Point) -> editor.document.TextDraft {
+    editor.document.TextDraft { pt, buf: "", marked: .None }
+}
+
+/// Converts a UTF-16 code-unit offset to a UTF-8 byte offset in `s`.
+pub fn utf16_to_byte(s: str, utf16: u64) -> u64 {
+    let at: u64 = 0
+    let units: u64 = 0
+    let n = s.len()
+    while at < n {
+        if units >= utf16 {
+            return at
+        }
+        let step_bytes = std.text.scalar_len(s.byte(at))
+        let step_u16: u64 = if step_bytes >= 4u64 { 2u64 } else { 1u64 }
+        units += step_u16
+        at += step_bytes
+    }
+    n
+}
+
+/// Converts a UTF-8 byte offset to a UTF-16 code-unit offset in `s`.
+pub fn byte_to_utf16(s: str, byte_off: u64) -> u64 {
+    let limit = if byte_off > s.len() { s.len() } else { byte_off }
+    let at: u64 = 0
+    let units: u64 = 0
+    while at < limit {
+        let step_bytes = std.text.scalar_len(s.byte(at))
+        let step_u16: u64 = if step_bytes >= 4u64 { 2u64 } else { 1u64 }
+        units += step_u16
+        at += step_bytes
+    }
+    units
+}
+
+priv fn replace_byte_range(s: str, start: u64, end: u64, replacement: str) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else if end < a { a } else { end }
+    let out = ""
+    if a > 0u64 {
+        let pre: str = s[0u64..a]
+        out.push(pre)
+    }
+    out.push(replacement)
+    if b < n {
+        let suf: str = s[b..n]
+        out.push(suf)
+    }
+    out
+}
+
+priv fn resolve_draft_range(d: editor.document.TextDraft, range_utf16: Option<editor.document.ByteRange>) -> editor.document.ByteRange {
+    if range_utf16 is .Some(r) {
+        return editor.document.ByteRange {
+            start: utf16_to_byte(d.buf, r.start),
+            end: utf16_to_byte(d.buf, r.end),
+        }
+    }
+    if d.marked is .Some(m) {
+        return m
+    }
+    let n = d.buf.len()
+    editor.document.ByteRange { start: n, end: n }
+}
+
+pub fn TextDraft.text_for_utf16_range(
+    d: editor.document.TextDraft,
+    range_utf16: editor.document.ByteRange,
+) -> (str, editor.document.ByteRange) {
+    let b_start = utf16_to_byte(d.buf, range_utf16.start)
+    let b_end = utf16_to_byte(d.buf, range_utf16.end)
+    let actual = editor.document.ByteRange {
+        start: byte_to_utf16(d.buf, b_start),
+        end: byte_to_utf16(d.buf, b_end),
+    }
+    let slice_v: view str = d.buf[b_start..b_end]
+    (slice_v.to_owned(), actual)
+}
+
+pub fn TextDraft.selected_utf16_end(d: editor.document.TextDraft) -> u64 {
+    byte_to_utf16(d.buf, d.buf.len())
+}
+
+pub fn TextDraft.marked_utf16_range(d: editor.document.TextDraft) -> Option<editor.document.ByteRange> {
+    let .Some(m) = d.marked else {
+        return .None
+    }
+    .Some(editor.document.ByteRange {
+        start: byte_to_utf16(d.buf, m.start),
+        end: byte_to_utf16(d.buf, m.end),
+    })
+}
+
+pub fn TextDraft.unmark(mut d: editor.document.TextDraft) {
+    d.marked = .None
+}
+
+pub fn TextDraft.replace(
+    mut d: editor.document.TextDraft,
+    range_utf16: Option<editor.document.ByteRange>,
+    new_text: str,
+) {
+    let r = resolve_draft_range(d, range_utf16)
+    d.buf = replace_byte_range(d.buf, r.start, r.end, new_text)
+    d.marked = .None
+}
+
+pub fn TextDraft.replace_and_mark(
+    mut d: editor.document.TextDraft,
+    range_utf16: Option<editor.document.ByteRange>,
+    new_text: str,
+) {
+    let r = resolve_draft_range(d, range_utf16)
+    d.buf = replace_byte_range(d.buf, r.start, r.end, new_text)
+    if new_text.is_empty() {
+        d.marked = .None
+    } else {
+        d.marked = .Some(editor.document.ByteRange {
+            start: r.start,
+            end: r.start + new_text.len(),
+        })
+    }
+}
+
+/// Mid-composition the IME owns Backspace; returns whether a scalar char was removed.
+pub fn TextDraft.backspace(mut d: editor.document.TextDraft) -> bool {
+    if d.marked.is_some() || d.buf.is_empty() {
+        return false
+    }
+    let cut = std.text.char_start_before(d.buf, d.buf.len())
+    let prefix: view str = d.buf[0u64..cut]
+    let next = prefix.to_owned()
+    d.buf = next
+    true
+}
+
+/// Candidate-window anchor rect in logical client coordinates.
+pub fn TextDraft.ime_bounds(
+    d: editor.document.TextDraft,
+    offset: core.geom.Point,
+    scale: f32,
+) -> core.geom.Rect {
+    let s = if scale < 0.01 { 0.01 } else { scale }
+    core.geom.Rect {
+        x: (d.pt.x - offset.x) / s,
+        y: (d.pt.y - offset.y) / s,
+        w: 1.0,
+        h: TEXT_FONT_SIZE / s,
+    }
+}
+
+// --- Shared toolbar dispatch & cross-seam GroupEditState ---
+
+/// Fold a pending text draft into the document.
+pub fn commit_text_draft(
+    mut session: editor.document.Session,
+    mut text: Option<editor.document.TextDraft>,
+) {
+    let taken = std.mem.replace(mut text, .None)
+    if taken is .Some(edit) {
+        session.add_text(edit.pt, edit.buf)
+    }
+}
+
+/// Shared toolbar button dispatch for both overlay and pin-edit sessions.
+/// Returns `false` for host-specific actions (Complete, Cancel, OCR, Save, ...).
+pub fn handle_common_toolbar(
+    mut session: editor.document.Session,
+    mut text: Option<editor.document.TextDraft>,
+    mut color_open: bool,
+    id: str,
+) -> bool {
+    if id == editor.toolbar.UNDO || id == editor.toolbar.REDO || id == editor.toolbar.CANCEL {
+        if text.is_some() {
+            text = .None
+            return true
+        }
+    } else {
+        commit_text_draft(mut session, mut text)
+    }
+    color_open = id == editor.toolbar.COLOR && !color_open
+    if editor.document.Tool.from_id(id) is .Some(tool) {
+        session.cancel_draft()
+        session.tool = tool
+        return true
+    }
+    if id == editor.toolbar.COLOR {
+        return true
+    }
+    if id == editor.toolbar.UNDO {
+        let _ = session.undo()
+        return true
+    }
+    if id == editor.toolbar.REDO {
+        let _ = session.redo()
+        return true
+    }
+    if id == editor.toolbar.CLEAR {
+        session.clear()
+        return true
+    }
+    false
+}
+
+/// Cross-seam annotation editing state shared by all tiles of a stitched pin group.
+pub struct GroupEditState {
+    pub group: u64 = 0
+    pub session: editor.document.Session = editor.document.Session {}
+    pub text: Option<editor.document.TextDraft> = .None
+    pub color_open: bool = false
+    /// Screen physical pixel top-left of the group's bounding box when editing began.
+    pub origin_x: i32 = 0
+    pub origin_y: i32 = 0
+    /// Screen-pixel extent of the composited backdrop.
+    pub extent_w: u32 = 0
+    pub extent_h: u32 = 0
+    /// Composited screen-space BGRA backdrop for live mosaic averaging.
+    pub backdrop: Vec<u8> = []
+}
+
+pub fn GroupEditState.new(
+    group: u64,
+    origin_x: i32,
+    origin_y: i32,
+    extent_w: u32,
+    extent_h: u32,
+    move backdrop: Vec<u8>,
+) -> editor.document.GroupEditState {
+    editor.document.GroupEditState {
+        group,
+        session: editor.document.Session.new(),
+        text: .None,
+        color_open: false,
+        origin_x,
+        origin_y,
+        extent_w,
+        extent_h,
+        backdrop,
+    }
+}
+
+/// Lands any in-progress stroke draft and text draft before flattening/exporting.
+pub fn GroupEditState.commit_drafts(mut g: editor.document.GroupEditState) {
+    g.session.pointer_released()
+    commit_text_draft(mut g.session, mut g.text)
+}
+
+/// Edit-space point sitting at a member tile's client origin.
+pub fn GroupEditState.tile_edit_offset(
+    g: editor.document.GroupEditState,
+    tile_left: i32,
+    tile_top: i32,
+) -> core.geom.Point {
+    core.geom.Point {
+        x: (tile_left - g.origin_x).to_f32(),
+        y: (tile_top - g.origin_y).to_f32(),
+    }
+}
+
+/// Maps a tile-local logical pointer position into shared group edit space.
+pub fn GroupEditState.to_edit_point(
+    g: editor.document.GroupEditState,
+    tile_left: i32,
+    tile_top: i32,
+    local_x: f32,
+    local_y: f32,
+    scale: f32,
+) -> core.geom.Point {
+    let s = if scale < 0.01 { 0.01 } else { scale }
+    let off = g.tile_edit_offset(tile_left, tile_top)
+    core.geom.Point {
+        x: off.x + local_x * s,
+        y: off.y + local_y * s,
+    }
+}
+
+pub fn GroupEditState.handle_toolbar(mut g: editor.document.GroupEditState, id: str) -> bool {
+    handle_common_toolbar(mut g.session, mut g.text, mut g.color_open, id)
+}
+
+/// Crops an edit-space BGRA sub-rect `(x, y, w, h)` from the group's composited backdrop
+/// (tight stride `w * 4`) for live mosaic averaging.
+@overflow(wrap)
+pub fn GroupEditState.readback(
+    g: editor.document.GroupEditState,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
+    if w == 0u32 || h == 0u32 || x + w > g.extent_w || y + h > g.extent_h {
+        return .None
+    }
+    let row_bytes = w.to_u64() * 4u64
+    let ew = g.extent_w.to_u64()
+    if g.backdrop.len() < ew * g.extent_h.to_u64() * 4u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.filled(row_bytes * h.to_u64(), 0u8)
+    for row in 0u64..h.to_u64() {
+        let src_off = ((y.to_u64() + row) * ew + x.to_u64()) * 4u64
+        let dst_off = row * row_bytes
+        for k in 0u64..row_bytes {
+            out[dst_off + k] = g.backdrop[src_off + k]
+        }
+    }
+    .Some(out)
+}
+
+// --- Tests (ported from crates/zshot/src/overlay/editor.rs + TextDraft + delete + history depth) ---
+
+priv fn pt(x: f32, y: f32) -> core.geom.Point {
+    core.geom.Point { x, y }
+}
+
+test "session defaults" {
+    let s = editor.document.Session.new()
+    assert s.tool is .Select
+    assert s.mosaic_block == 16u32
+    assert s.stroke_argb == editor.theme.DEFAULT_STROKE_ARGB
+    assert s.stroke_width == 4.0
+}
+
+test "rect press move release adds element" {
+    let s = editor.document.Session.new()
+    s.tool = .Rect
+    assert s.pointer_pressed(pt(10.0, 10.0)) == .Capture
+    s.pointer_moved(pt(40.0, 30.0))
+    s.pointer_released()
+    assert s.elements.len() == 1u64
+    assert s.elements[0u64].shape is .Rect
+    assert s.elements[0u64].bounds == core.geom.Rect { x: 10.0, y: 10.0, w: 30.0, h: 20.0 }
+}
+
+test "tiny non pen draft is discarded" {
+    let s = editor.document.Session.new()
+    s.tool = .Rect
+    let _ = s.pointer_pressed(pt(5.0, 5.0))
+    s.pointer_moved(pt(5.5, 5.5))
+    s.pointer_released()
+    assert s.elements.is_empty()
+}
+
+test "tiny pen is kept" {
+    let s = editor.document.Session.new()
+    s.tool = .Pen
+    let _ = s.pointer_pressed(pt(8.0, 8.0))
+    s.pointer_released()
+    assert s.elements.len() == 1u64
+    assert s.elements[0u64].shape is .Pen { .. }
+}
+
+test "arrow and mosaic and text create matching shapes" {
+    let s = editor.document.Session.new()
+    s.tool = .Arrow
+    let _ = s.pointer_pressed(pt(0.0, 0.0))
+    s.pointer_moved(pt(20.0, 0.0))
+    s.pointer_released()
+    assert s.elements[0u64].shape is .Arrow { .. }
+
+    s.tool = .Mosaic
+    let _ = s.pointer_pressed(pt(0.0, 10.0))
+    s.pointer_moved(pt(32.0, 42.0))
+    s.pointer_released()
+    match s.elements[1u64].shape {
+        .Mosaic { points, block_size } => {
+            assert block_size == 16
+            assert points[0u64] == pt(0.0, 10.0)
+            assert points[points.len() - 1u64] == pt(32.0, 42.0)
+        }
+        _ => assert false
+    }
+
+    s.tool = .Text
+    assert s.pointer_pressed(pt(50.0, 50.0)) == .RequestText
+    s.add_text(pt(50.0, 50.0), "hi")
+    assert s.elements[2u64].shape is .Text { .. }
+}
+
+test "undo then redo of an add" {
+    let s = editor.document.Session.new()
+    s.tool = .Rect
+    let _ = s.pointer_pressed(pt(0.0, 0.0))
+    s.pointer_moved(pt(10.0, 10.0))
+    s.pointer_released()
+    assert s.elements.len() == 1u64
+    assert s.undo()
+    assert s.elements.is_empty()
+    assert s.redo()
+    assert s.elements.len() == 1u64
+}
+
+test "new add clears redo stack" {
+    let s = editor.document.Session.new()
+    s.tool = .Rect
+    let _ = s.pointer_pressed(pt(0.0, 0.0))
+    s.pointer_moved(pt(10.0, 10.0))
+    s.pointer_released()
+    let _ = s.undo()
+    assert s.history.can_redo()
+    let _ = s.pointer_pressed(pt(20.0, 20.0))
+    s.pointer_moved(pt(40.0, 40.0))
+    s.pointer_released()
+    assert !s.history.can_redo()
+    assert s.elements.len() == 1u64
+}
+
+test "undo clear restores elements" {
+    let s = editor.document.Session.new()
+    s.tool = .Rect
+    let _ = s.pointer_pressed(pt(0.0, 0.0))
+    s.pointer_moved(pt(8.0, 8.0))
+    s.pointer_released()
+    s.clear()
+    assert s.elements.is_empty()
+    assert s.undo()
+    assert s.elements.len() == 1u64
+}
+
+test "history caps at 80 entries" {
+    let s = editor.document.Session.new()
+    s.tool = .Rect
+    for i in 0u64..95u64 {
+        let x = i.to_f32()
+        let _ = s.pointer_pressed(pt(x, 0.0))
+        s.pointer_moved(pt(x + 10.0, 10.0))
+        s.pointer_released()
+    }
+    assert s.elements.len() == 95u64
+    assert s.history.undo_len() == 80u64
+    let undone: u64 = 0
+    while s.undo() {
+        undone += 1u64
+    }
+    assert undone == 80u64
+    assert s.elements.len() == 15u64
+}
+
+test "select hit test drag and delete with undo" {
+    let s = editor.document.Session.new()
+    s.tool = .Rect
+    let _ = s.pointer_pressed(pt(10.0, 10.0))
+    s.pointer_moved(pt(50.0, 50.0))
+    s.pointer_released()
+    let id = s.elements[0u64].id
+
+    s.tool = .Select
+    let _ = s.pointer_pressed(pt(20.0, 20.0))
+    assert s.selected_id == .Some(id)
+    s.pointer_moved(pt(35.0, 40.0))
+    s.pointer_released()
+    assert s.elements[0u64].bounds.x == 25.0
+    assert s.elements[0u64].bounds.y == 30.0
+    assert s.undo()
+    assert s.elements[0u64].bounds.x == 10.0
+    assert s.elements[0u64].bounds.y == 10.0
+    assert s.redo()
+    assert s.elements[0u64].bounds.x == 25.0
+
+    // Re-select and delete
+    let _ = s.pointer_pressed(pt(30.0, 35.0))
+    s.pointer_released()
+    assert s.delete_selected()
+    assert s.elements.is_empty()
+    assert s.undo()
+    assert s.elements.len() == 1u64
+    assert s.elements[0u64].id == id
+}
+
+test "text bounds count characters not bytes" {
+    let s = editor.document.Session.new()
+    s.add_text(pt(0.0, 0.0), "你好")
+    let t = editor.document.Session.new()
+    t.add_text(pt(0.0, 0.0), "ab")
+    assert s.elements[0u64].bounds.w == t.elements[0u64].bounds.w
+}
+
+test "empty text is ignored" {
+    let s = editor.document.Session.new()
+    s.add_text(pt(1.0, 1.0), "   ")
+    assert s.elements.is_empty()
+}
+
+test "filled arrow is qq triangle not v stroke" {
+    let .Some(g) = editor.document.filled_arrow(pt(0.0, 0.0), pt(100.0, 0.0), 3.0) else {
+        assert false
+        return
+    }
+    assert std.f64.abs(g.tip.x.to_f64() - 100.0) < 1e-5
+    assert std.f64.abs(g.tip.y.to_f64()) < 1e-5
+    assert g.tail == pt(0.0, 0.0)
+    assert g.neck_width() >= 8.0
+    assert g.head_width() > g.neck_width() + 2.0
+    assert g.neck_left.x > 40.0 && g.neck_left.x < 100.0
+    assert g.left.y > 0.0 && g.right.y < 0.0
+}
+
+test "filled arrow body tapers from a point" {
+    let .Some(g) = editor.document.filled_arrow(pt(0.0, 0.0), pt(80.0, 0.0), 3.0) else {
+        assert false
+        return
+    }
+    let mid_x = g.neck_left.x.to_f64() * 0.4
+    let t = mid_x / g.neck_left.x.to_f64()
+    let half_at_mid = g.neck_width() / 2.0 * t
+    assert half_at_mid < g.neck_width() / 2.0 - 1.0
+    assert g.tail.x < g.neck_left.x && g.neck_left.x < g.tip.x
+}
+
+test "short arrow head is not wider than it is long" {
+    let .Some(g) = editor.document.filled_arrow(pt(0.0, 0.0), pt(10.0, 0.0), 4.0) else {
+        assert false
+        return
+    }
+    let head_len = g.tip.x.to_f64() - g.left.x.to_f64()
+    assert g.head_width() <= head_len * 2.0
+}
+
+test "filled arrow none when too short" {
+    assert editor.document.filled_arrow(pt(1.0, 1.0), pt(1.4, 1.0), 3.0).is_none()
+}
+
+test "mosaic cells align to image grid not stroke" {
+    let pts0: Vec<core.geom.Point> = [pt(37.0, 100.0), pt(87.0, 100.0)]
+    let c37 = editor.document.mosaic_cells(pts0.view_of(), 16)
+    assert !c37.is_empty()
+    for c in c37 {
+        assert (c.gx * 16) % 16 == 0
+    }
+    let pa: Vec<core.geom.Point> = [pt(0.0, 100.0), pt(50.0, 100.0)]
+    let pb: Vec<core.geom.Point> = [pt(32.0, 100.0), pt(82.0, 100.0)]
+    let a = editor.document.mosaic_cells(pa.view_of(), 16)
+    let b = editor.document.mosaic_cells(pb.view_of(), 16)
+    for c in a {
+        let shifted = editor.document.CellCoord { gx: c.gx + 2, gy: c.gy }
+        assert b.contains(shifted)
+    }
+}
+
+test "mosaic cells dedupe across segments" {
+    let pts: Vec<core.geom.Point> = [pt(50.0, 50.0), pt(80.0, 50.0), pt(50.0, 50.0)]
+    let doubled = editor.document.mosaic_cells(pts.view_of(), 16)
+    let uniq = doubled.clone()
+    uniq.sort()
+    uniq.dedup_by { a, b => a == b }
+    assert doubled.len() == uniq.len()
+}
+
+test "scaled maps geometry stroke and block" {
+    let el = editor.document.Element {
+        id: 1u64,
+        bounds: core.geom.Rect { x: 10.0, y: 20.0, w: 30.0, h: 40.0 },
+        stroke: 0xFFFF0000u32,
+        stroke_width: 4.0,
+        shape: .Mosaic {
+            points: [pt(10.0, 20.0)],
+            block_size: 16,
+        },
+    }
+    let s = el.scaled(0.5)
+    assert s.bounds == core.geom.Rect { x: 5.0, y: 10.0, w: 15.0, h: 20.0 }
+    assert s.stroke_width == 2.0
+    match s.shape {
+        .Mosaic { points, block_size } => {
+            assert points[0u64] == pt(5.0, 10.0)
+            assert block_size == 8
+        }
+        _ => assert false
+    }
+    assert el.scaled(1.0) == el
+}
+
+test "text draft ime composition and backspace" {
+    let d = editor.document.TextDraft.new(pt(10.0, 20.0))
+    d.replace(.None, "A")
+    d.replace_and_mark(.None, "ni")
+    assert d.buf == "Ani"
+    assert d.marked_utf16_range() == .Some(editor.document.ByteRange { start: 1u64, end: 3u64 })
+    // Backspace is ignored while IME composition is marked.
+    assert !d.backspace()
+    // Commit Chinese text replacing marked composition.
+    d.replace(.None, "你好")
+    assert d.buf == "A你好"
+    assert d.marked.is_none()
+    assert d.selected_utf16_end() == 3u64
+    // Backspace pops one full CJK scalar char.
+    assert d.backspace()
+    assert d.buf == "A你"
+}
+
+test "group edit commit drafts lands active stroke and text" {
+    let g = editor.document.GroupEditState.new(1u64, 100, 200, 100u32, 100u32, [])
+    g.session.tool = .Rect
+    let _ = g.session.pointer_pressed(pt(4.0, 4.0))
+    g.session.pointer_moved(pt(40.0, 40.0))
+    let td = editor.document.TextDraft.new(pt(5.0, 50.0))
+    td.buf = "export"
+    g.text = .Some(td)
+    g.commit_drafts()
+    assert g.text.is_none()
+    assert g.session.elements.len() == 2u64
+    assert g.tile_edit_offset(120, 210) == pt(20.0, 10.0)
+}
+
+test "hit test covers arrow pen mosaic and text shapes" {
+    let arrow = editor.document.Element {
+        id: 1u64,
+        bounds: core.geom.Rect { x: 10.0, y: 10.0, w: 90.0, h: 1.0 },
+        stroke: editor.theme.STROKE_ARGB,
+        stroke_width: 4.0,
+        shape: .Arrow { start: pt(10.0, 10.0), end: pt(100.0, 10.0), head: 12.0 },
+    }
+    assert arrow.hit_test(pt(50.0, 12.0))
+    assert !arrow.hit_test(pt(50.0, 30.0))
+
+    let pen = editor.document.Element {
+        id: 2u64,
+        bounds: core.geom.Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 },
+        stroke: editor.theme.STROKE_ARGB,
+        stroke_width: 4.0,
+        shape: .Pen { points: [pt(0.0, 0.0), pt(20.0, 20.0)] },
+    }
+    assert pen.hit_test(pt(10.0, 11.0))
+    assert !pen.hit_test(pt(0.0, 20.0))
+
+    let mosaic = editor.document.Element {
+        id: 3u64,
+        bounds: core.geom.Rect { x: 50.0, y: 50.0, w: 1.0, h: 1.0 },
+        stroke: editor.theme.STROKE_ARGB,
+        stroke_width: 1.0,
+        shape: .Mosaic { points: [pt(50.0, 50.0)], block_size: 16 },
+    }
+    // Brush radius = 16 * 1.5 = 24
+    assert mosaic.hit_test(pt(70.0, 50.0))
+    assert !mosaic.hit_test(pt(80.0, 50.0))
+}
+
+test "handle common toolbar commits or discards text draft and toggles color" {
+    let s = editor.document.Session.new()
+    let td: Option<editor.document.TextDraft> = .Some(editor.document.TextDraft {
+        pt: pt(10.0, 10.0),
+        buf: "draft1",
+        marked: .None,
+    })
+    let color_open = false
+    // Cancel discards active text draft and consumes click.
+    assert editor.document.handle_common_toolbar(mut s, mut td, mut color_open, editor.toolbar.CANCEL)
+    assert td.is_none()
+    assert s.elements.is_empty()
+
+    // Switching tool commits active text draft.
+    td = .Some(editor.document.TextDraft { pt: pt(10.0, 10.0), buf: "kept", marked: .None })
+    assert editor.document.handle_common_toolbar(mut s, mut td, mut color_open, editor.toolbar.ARROW)
+    assert td.is_none()
+    assert s.tool == .Arrow
+    assert s.elements.len() == 1u64
+
+    // Color toggles popup, other button closes it.
+    assert editor.document.handle_common_toolbar(mut s, mut td, mut color_open, editor.toolbar.COLOR)
+    assert color_open
+    assert editor.document.handle_common_toolbar(mut s, mut td, mut color_open, editor.toolbar.UNDO)
+    assert !color_open
+    assert s.elements.is_empty()
+    // Host-owned Complete returns false.
+    assert !editor.document.handle_common_toolbar(mut s, mut td, mut color_open, editor.toolbar.COMPLETE)
+}

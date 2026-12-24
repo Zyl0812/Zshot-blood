@@ -1,0 +1,143 @@
+namespace core.hdr
+
+/// Scene-referred scRGB reference white (1.0 == 80 nits).
+pub const REFERENCE_WHITE_NITS: f32 = 80.0
+
+/// DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: i32 = 0
+
+/// DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 (HDR10 / PQ / BT.2020)
+pub const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: i32 = 12
+
+/// White-level adjustment: `sample * (in_nits / max(out_nits, 1.0))`.
+pub fn white_level_adjust(sample: f32, in_nits: f32, out_nits: f32) -> f32 {
+    let out = if out_nits > 1.0 { out_nits } else { 1.0 }
+    sample * (in_nits / out)
+}
+
+/// Scales linear scRGB (1.0 = 80 nits) so the display's SDR white level maps to 1.0.
+pub fn tonemap_linear(scrgb: f32, sdr_white_nits: f32) -> f32 {
+    core.hdr.white_level_adjust(scrgb, core.hdr.REFERENCE_WHITE_NITS, sdr_white_nits)
+}
+
+/// Piecewise sRGB OETF (linear -> sRGB): threshold 0.0031308, gamma 1/2.4.
+pub fn srgb_oetf(linear: f32) -> f32 {
+    let x = std.f32.abs(linear)
+    if x <= 0.0031308 {
+        linear * 12.92
+    } else {
+        let sign = if linear < 0.0 { -1.0 } else { 1.0 }
+        sign * (1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055)
+    }
+}
+
+/// Piecewise sRGB EOTF (sRGB -> linear): inverse of `srgb_oetf`.
+pub fn srgb_eotf(encoded: f32) -> f32 {
+    let x = std.f32.abs(encoded)
+    if x <= 0.04045 {
+        encoded / 12.92
+    } else {
+        let sign = if encoded < 0.0 { -1.0 } else { 1.0 }
+        sign * std.f32.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// ST 2084 / PQ EOTF: maps non-linear PQ signal `[0, 1]` to absolute luminance in nits `[0, 10000]`.
+pub fn pq_eotf_nits(pq: f32) -> f32 {
+    let c = if pq <= 0.0 { return 0.0 } else if pq >= 1.0 { 1.0 } else { pq }
+    let m1: f32 = 0.1593017578125
+    let m2: f32 = 78.84375
+    let c1: f32 = 0.8359375
+    let c2: f32 = 18.8515625
+    let c3: f32 = 18.6875
+    let p = std.f32.pow(c, 1.0 / m2)
+    let num = std.f32.max(p - c1, 0.0)
+    let den = c2 - c3 * p
+    if den <= 0.0 { return 10000.0 }
+    std.f32.pow(num / den, 1.0 / m1) * 10000.0
+}
+
+/// ST 2084 / PQ OETF: maps absolute luminance in nits `[0, 10000]` to PQ signal `[0, 1]`.
+pub fn pq_oetf_from_nits(nits: f32) -> f32 {
+    if nits <= 0.0 { return 0.0 }
+    let y = if nits >= 10000.0 { 1.0 } else { nits / 10000.0 }
+    let m1: f32 = 0.1593017578125
+    let m2: f32 = 78.84375
+    let c1: f32 = 0.8359375
+    let c2: f32 = 18.8515625
+    let c3: f32 = 18.6875
+    let ym = std.f32.pow(y, m1)
+    std.f32.pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2)
+}
+
+/// Converts a single linear scRGB channel sample into an 8-bit sRGB value.
+pub fn tonemap_srgb8(scrgb: f32, sdr_white_nits: f32) -> u8 {
+    let encoded = core.hdr.srgb_oetf(core.hdr.tonemap_linear(scrgb, sdr_white_nits))
+    let clamped = if encoded < 0.0 { 0.0 } else if encoded > 1.0 { 1.0 } else { encoded }
+    let q = std.f32.floor(clamped * 255.0 + 0.5)
+    if q <= 0.0 { 0u8 } else if q >= 255.0 { 255u8 } else { q.to_u8() }
+}
+
+/// HDR iff `DXGI_OUTPUT_DESC1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`.
+pub fn is_hdr_color_space(color_space: i32) -> bool {
+    color_space == core.hdr.DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+}
+
+/// `DISPLAYCONFIG_SDR_WHITE_LEVEL` encodes `(nits / 80) * 1000` (1000 => 80 nits).
+pub fn sdr_white_nits_from_displayconfig(raw_sdr_white_level: u32) -> f32 {
+    if raw_sdr_white_level == 0u32 { return core.hdr.REFERENCE_WHITE_NITS }
+    (raw_sdr_white_level.to_f32() / 1000.0) * core.hdr.REFERENCE_WHITE_NITS
+}
+
+test "eighty nits passthrough and 203 nits mapping" {
+    assert std.f32.abs(core.hdr.tonemap_linear(1.0, 80.0) - 1.0) < 0.00001
+    assert core.hdr.tonemap_srgb8(1.0, 80.0) == 255u8
+    assert core.hdr.tonemap_srgb8(0.0, 80.0) == 0u8
+
+    let scrgb_white: f32 = 203.0 / 80.0
+    assert std.f32.abs(core.hdr.tonemap_linear(scrgb_white, 203.0) - 1.0) < 0.0001
+    assert core.hdr.tonemap_srgb8(scrgb_white, 203.0) == 255u8
+}
+
+test "srgb oetf and eotf piecewise round trip" {
+    let low = core.hdr.srgb_oetf(0.002)
+    assert std.f32.abs(low - 0.002 * 12.92) < 0.00001
+    let high = core.hdr.srgb_oetf(0.5)
+    let expected = 1.055 * std.f32.pow(0.5, 1.0 / 2.4) - 0.055
+    assert std.f32.abs(high - expected) < 0.00001
+
+    assert std.f32.abs(core.hdr.srgb_eotf(low) - 0.002) < 0.0001
+    assert std.f32.abs(core.hdr.srgb_eotf(high) - 0.5) < 0.0001
+}
+
+test "pq st2084 round trip" {
+    let pq203 = core.hdr.pq_oetf_from_nits(203.0)
+    assert std.f32.abs(core.hdr.pq_eotf_nits(pq203) - 203.0) < 0.1
+    assert core.hdr.pq_eotf_nits(0.0) == 0.0
+    assert std.f32.abs(core.hdr.pq_eotf_nits(1.0) - 10000.0) < 1.0
+}
+
+test "displayconfig and hdr color space" {
+    assert std.f32.abs(core.hdr.sdr_white_nits_from_displayconfig(1000u32) - 80.0) < 0.001
+    assert std.f32.abs(core.hdr.sdr_white_nits_from_displayconfig(2537u32) - 203.0) < 0.1
+    assert core.hdr.sdr_white_nits_from_displayconfig(3000u32) == 240.0
+    assert core.hdr.sdr_white_nits_from_displayconfig(0u32) == 80.0
+
+    assert core.hdr.is_hdr_color_space(core.hdr.DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+    assert !core.hdr.is_hdr_color_space(core.hdr.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+}
+
+test "lift then tonemap round trips within 1 across all 256 values" {
+    let whites: [f32; 3] = [80.0, 203.0, 400.0]
+    for wi in 0u64..3u64 {
+        let sdr_white = whites[wi]
+        for v in 0u32..256u32 {
+            let x = v.to_f32() / 255.0
+            let lifted = core.hdr.white_level_adjust(x, sdr_white, core.hdr.REFERENCE_WHITE_NITS)
+            let back = core.hdr.tonemap_srgb8(lifted, sdr_white).to_i32()
+            let direct = core.hdr.tonemap_srgb8(x, core.hdr.REFERENCE_WHITE_NITS).to_i32()
+            let diff = if back >= direct { back - direct } else { direct - back }
+            assert diff <= 1i32
+        }
+    }
+}

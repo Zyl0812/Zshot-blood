@@ -1,0 +1,210 @@
+namespace editor.theme
+
+// Floating toolbar & overlay chrome color tokens (light theme, brand blue accent).
+// Exact parity with `crates/zshot/src/overlay/theme.rs`.
+
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+    pub a: u8 = 255
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColorF {
+    pub r: f32 = 0.0
+    pub g: f32 = 0.0
+    pub b: f32 = 0.0
+    pub a: f32 = 1.0
+}
+
+@derive(Eq, Show)
+pub struct Swatch {
+    pub hex: str
+    pub rgb: u32
+    pub argb: u32
+}
+
+// --- ARGB8 color tokens (0xAARRGGBB, directly usable by ZshotDrawCmd.color) ---
+
+pub const BASE_ARGB: u32 = 0xFF191A1D
+pub const SURFACE_ARGB: u32 = 0xF0FFFFFF
+pub const ELEVATED_SURFACE_ARGB: u32 = 0xFFF3F4F6
+pub const PRIMARY_FG_ARGB: u32 = 0xFF1C1D21
+pub const SECONDARY_FG_ARGB: u32 = 0xFF6B6F78
+pub const DISABLED_FG_ARGB: u32 = 0xFF9AA0A8
+pub const ACCENT_ARGB: u32 = 0xFF548CFF
+pub const ACCENT_HOVER_ARGB: u32 = 0xFF6A9CFF
+pub const ACCENT_PRESSED_ARGB: u32 = 0xFF4278E8
+pub const ACTIVE_BG_ARGB: u32 = 0x29548CFF
+pub const BORDER_ARGB: u32 = 0x0F000000
+pub const DANGER_ARGB: u32 = 0xFFFF5A52
+pub const SUCCESS_ARGB: u32 = 0xFF35C96F
+pub const TRANSPARENT_ARGB: u32 = 0x00000000
+pub const CHROME_SHADOW_ARGB: u32 = 0x1F191A1D
+
+// Exact float alphas for translucent washes.
+pub const SURFACE_ALPHA: f32 = 0.94
+pub const ACTIVE_BG_ALPHA: f32 = 0.16
+pub const BORDER_ALPHA: f32 = 0.06
+pub const CHROME_SHADOW_ALPHA: f32 = 0.12
+
+/// Default ARGB for annotation strokes (`#FA3C3C`).
+pub const DEFAULT_STROKE_ARGB: u32 = 0xFFFA3C3C
+pub const STROKE_ARGB: u32 = 0xFFFA3C3C
+
+/// Annotation palette (8 swatches, packed 0xAARRGGBB). First entry is `DEFAULT_STROKE_ARGB`.
+pub const SWATCHES: [u32; 8] = [
+    0xFFFA3C3C,
+    0xFFFF8C00,
+    0xFFFFD700,
+    0xFF22B14C,
+    0xFF3B82F6,
+    0xFFA855F7,
+    0xFF1E1E1E,
+    0xFFFFFFFF,
+]
+
+pub const SWATCH_HEX: [str; 8] = [
+    "#FA3C3C",
+    "#FF8C00",
+    "#FFD700",
+    "#22B14C",
+    "#3B82F6",
+    "#A855F7",
+    "#1E1E1E",
+    "#FFFFFF",
+]
+
+pub const SWATCH_COUNT: u64 = 8
+
+// --- Toolbar sizing constants (logical px, matching Rust toolbar.rs) ---
+
+pub const TOOLBAR_BTN: f32 = 36.0
+pub const TOOLBAR_ICON: f32 = 20.0
+pub const TOOLBAR_SWATCH_ICON: f32 = 16.0
+pub const TOOLBAR_PAD: f32 = 4.0
+pub const TOOLBAR_ITEM_GAP: f32 = 2.0
+pub const TOOLBAR_H: f32 = 44.0
+pub const TOOLBAR_ANCHOR_GAP: f32 = 8.0
+pub const TOOLBAR_SWATCH: f32 = 22.0
+pub const TOOLBAR_SWATCH_GAP: f32 = 6.0
+pub const TOOLBAR_RADIUS: f32 = 12.0
+pub const TOOLBAR_BTN_RADIUS: f32 = 6.0
+
+// --- Color conversion helpers ---
+
+pub fn rgb_to_color_f(rgb24: u32, alpha: f32) -> editor.theme.ColorF {
+    let r = ((rgb24 >> 16u32) & 0xFFu32).to_f32() / 255.0
+    let g = ((rgb24 >> 8u32) & 0xFFu32).to_f32() / 255.0
+    let b = (rgb24 & 0xFFu32).to_f32() / 255.0
+    editor.theme.ColorF { r, g, b, a: alpha }
+}
+
+pub fn argb_with_alpha(rgb24: u32, alpha: f32) -> u32 {
+    let clamped = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha }
+    let a = std.f32.round(clamped * 255.0).to_u32()
+    (a << 24u32) | (rgb24 & 0x00FFFFFFu32)
+}
+
+pub fn argb_to_rgba(argb: u32) -> editor.theme.Rgba {
+    editor.theme.Rgba {
+        r: ((argb >> 16u32) & 0xFFu32).to_u8(),
+        g: ((argb >> 8u32) & 0xFFu32).to_u8(),
+        b: (argb & 0xFFu32).to_u8(),
+        a: ((argb >> 24u32) & 0xFFu32).to_u8(),
+    }
+}
+
+pub fn argb_to_bgra(argb: u32) -> [u8; 4] {
+    [
+        (argb & 0xFFu32).to_u8(),
+        ((argb >> 8u32) & 0xFFu32).to_u8(),
+        ((argb >> 16u32) & 0xFFu32).to_u8(),
+        ((argb >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+pub fn color_f_rgb8(c: editor.theme.ColorF) -> (u8, u8, u8) {
+    (
+        std.f32.round(c.r * 255.0).to_u8(),
+        std.f32.round(c.g * 255.0).to_u8(),
+        std.f32.round(c.b * 255.0).to_u8(),
+    )
+}
+
+pub fn swatch_at(index: u64) -> Option<editor.theme.Swatch> {
+    if index >= SWATCH_COUNT {
+        return .None
+    }
+    let argb = SWATCHES[index]
+    .Some(editor.theme.Swatch {
+        hex: SWATCH_HEX[index],
+        rgb: argb & 0x00FFFFFFu32,
+        argb,
+    })
+}
+
+// --- Named color token accessors (matching Rust overlay/theme.rs) ---
+
+pub fn base() -> editor.theme.ColorF { rgb_to_color_f(0x191A1Du32, 1.0) }
+pub fn surface() -> editor.theme.ColorF { rgb_to_color_f(0xFFFFFFu32, SURFACE_ALPHA) }
+pub fn elevated_surface() -> editor.theme.ColorF { rgb_to_color_f(0xF3F4F6u32, 1.0) }
+pub fn primary_fg() -> editor.theme.ColorF { rgb_to_color_f(0x1C1D21u32, 1.0) }
+pub fn secondary_fg() -> editor.theme.ColorF { rgb_to_color_f(0x6B6F78u32, 1.0) }
+pub fn disabled_fg() -> editor.theme.ColorF { rgb_to_color_f(0x9AA0A8u32, 1.0) }
+pub fn accent() -> editor.theme.ColorF { rgb_to_color_f(0x548CFFu32, 1.0) }
+pub fn accent_hover() -> editor.theme.ColorF { rgb_to_color_f(0x6A9CFFu32, 1.0) }
+pub fn accent_pressed() -> editor.theme.ColorF { rgb_to_color_f(0x4278E8u32, 1.0) }
+pub fn active_background() -> editor.theme.ColorF { rgb_to_color_f(0x548CFFu32, ACTIVE_BG_ALPHA) }
+pub fn border() -> editor.theme.ColorF { editor.theme.ColorF { r: 0.0, g: 0.0, b: 0.0, a: BORDER_ALPHA } }
+pub fn danger() -> editor.theme.ColorF { rgb_to_color_f(0xFF5A52u32, 1.0) }
+pub fn success() -> editor.theme.ColorF { rgb_to_color_f(0x35C96Fu32, 1.0) }
+pub fn transparent() -> editor.theme.ColorF { editor.theme.ColorF { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+
+// --- Tests ---
+
+test "theme swatches" {
+    assert editor.theme.SWATCHES[0] == editor.theme.DEFAULT_STROKE_ARGB
+    assert editor.theme.SWATCHES[0] == editor.theme.STROKE_ARGB
+    assert editor.theme.SWATCH_HEX[0] == "#FA3C3C"
+    assert editor.theme.SWATCH_HEX[7] == "#FFFFFF"
+    let .Some(s0) = editor.theme.swatch_at(0u64) else {
+        assert false
+        return
+    }
+    assert s0.hex == "#FA3C3C"
+    assert s0.rgb == 0xFA3C3Cu32
+    assert (0xFF000000u32 | s0.rgb) == editor.theme.STROKE_ARGB
+    assert editor.theme.swatch_at(8u64).is_none()
+}
+
+test "surface and washes keep specified alpha" {
+    let surf = editor.theme.surface()
+    assert std.f32.abs(surf.a - 0.94) < 0.001
+    let active = editor.theme.active_background()
+    assert std.f32.abs(active.a - 0.16) < 0.001
+    let b = editor.theme.border()
+    assert std.f32.abs(b.a - 0.06) < 0.001
+    assert b.r == 0.0
+    assert b.g == 0.0
+    assert b.b == 0.0
+    assert editor.theme.argb_with_alpha(0xFFFFFFu32, 0.94) == editor.theme.SURFACE_ARGB
+    assert editor.theme.argb_with_alpha(0x548CFFu32, 0.16) == editor.theme.ACTIVE_BG_ARGB
+    assert editor.theme.argb_with_alpha(0x000000u32, 0.06) == editor.theme.BORDER_ARGB
+}
+
+test "opaque tokens match hex" {
+    assert editor.theme.color_f_rgb8(editor.theme.base()) == (0x19u8, 0x1Au8, 0x1Du8)
+    assert editor.theme.color_f_rgb8(editor.theme.elevated_surface()) == (0xF3u8, 0xF4u8, 0xF6u8)
+    assert editor.theme.color_f_rgb8(editor.theme.primary_fg()) == (0x1Cu8, 0x1Du8, 0x21u8)
+    assert editor.theme.color_f_rgb8(editor.theme.secondary_fg()) == (0x6Bu8, 0x6Fu8, 0x78u8)
+    assert editor.theme.color_f_rgb8(editor.theme.disabled_fg()) == (0x9Au8, 0xA0u8, 0xA8u8)
+    assert editor.theme.color_f_rgb8(editor.theme.accent()) == (0x54u8, 0x8Cu8, 0xFFu8)
+    assert editor.theme.color_f_rgb8(editor.theme.accent_hover()) == (0x6Au8, 0x9Cu8, 0xFFu8)
+    assert editor.theme.color_f_rgb8(editor.theme.accent_pressed()) == (0x42u8, 0x78u8, 0xE8u8)
+    assert editor.theme.color_f_rgb8(editor.theme.danger()) == (0xFFu8, 0x5Au8, 0x52u8)
+    assert editor.theme.color_f_rgb8(editor.theme.success()) == (0x35u8, 0xC9u8, 0x6Fu8)
+    assert editor.theme.argb_to_bgra(0xFFFA3C3Cu32) == [0x3Cu8, 0x3Cu8, 0xFAu8, 0xFFu8]
+}

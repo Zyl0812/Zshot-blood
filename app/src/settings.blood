@@ -1,0 +1,2487 @@
+namespace app.settings
+
+// Native Win32 + Direct2D/DirectWrite Settings Window (4 tabs: Screenshot,
+// OcrTranslate, Hotkeys, General). Renders light WinUI-style cards via
+// `native_render.DrawList` with pixel-exact hit-testing, caret/selection/IME
+// text inputs, Windows PasswordVault API key storage, and hotkey recording.
+
+@derive(Copy, Eq, Show)
+pub enum Page {
+    Screenshot
+    OcrTranslate
+    Hotkeys
+    General
+}
+
+pub enum SettingsAction {
+    None
+    SettingsChanged { cfg: core.config.Settings }
+    HotkeysChanged { cfg: core.config.Settings }
+    StartRecordHotkey { slot: i32 }
+    StopRecordHotkey
+    Closed
+}
+
+// --- Layout & Color Constants (WinUI Light Theme matching Rust settings/widgets.rs) ---
+
+priv const WIN_DEFAULT_W: i32 = 920
+priv const WIN_DEFAULT_H: i32 = 660
+priv const WIN_MIN_W: i32 = 720
+priv const WIN_MIN_H: i32 = 480
+
+priv const NAV_W: f32 = 168.0
+priv const HEADER_H: f32 = 60.0
+priv const PAGE_PAD: f32 = 24.0
+priv const CONTENT_MAX_W: f32 = 700.0
+priv const CARD_GAP: f32 = 6.0
+
+priv const BG_PAGE: u32 = 0xFFF3F3F3
+priv const BG_NAV: u32 = 0xFFEBEBEB
+priv const BG_NAV_ACTIVE: u32 = 0xFFE0E5EE
+priv const BG_NAV_HOVER: u32 = 0xFFE3E3E3
+priv const BG_CARD: u32 = 0xFFFBFBFB
+priv const BG_INPUT: u32 = 0xFFFFFFFF
+priv const BG_BTN: u32 = 0xFFFFFFFF
+priv const BG_BTN_HOVER: u32 = 0xFFF0F2F5
+priv const BG_TOGGLE_OFF: u32 = 0xFFD1D5DB
+priv const BG_CHECK_LOCKED: u32 = 0xFF94B8FF
+priv const BORDER_CARD: u32 = 0x14000000
+priv const BORDER_INPUT: u32 = 0x26000000
+priv const PILL_ACCENT_BG: u32 = 0x1F548CFF
+priv const PILL_DANGER_BG: u32 = 0x1FFF5A52
+priv const SELECTION_BG: u32 = 0x40548CFF
+
+// Focused text field IDs
+priv const FIELD_NONE: i32 = 0
+priv const FIELD_HEX_COLOR: i32 = 1
+priv const FIELD_BASE_URL: i32 = 2
+priv const FIELD_API_KEY: i32 = 3
+priv const FIELD_MODEL: i32 = 4
+priv const FIELD_TIMEOUT: i32 = 5
+priv const FIELD_PROMPT: i32 = 6
+
+// Open dropdown IDs
+priv const SELECT_NONE: i32 = 0
+priv const SELECT_LANGUAGE: i32 = 1
+
+// Hit target kinds
+priv const HIT_NAV: u32 = 1
+priv const HIT_PICK_SAVE_DIR: u32 = 2
+priv const HIT_OPEN_SAVE_DIR: u32 = 3
+priv const HIT_TOGGLE_TOOLBAR: u32 = 4
+priv const HIT_SWATCH: u32 = 5
+priv const HIT_STROKE_DEC: u32 = 6
+priv const HIT_STROKE_INC: u32 = 7
+priv const HIT_STROKE_PRESET: u32 = 8
+priv const HIT_MOSAIC_DEC: u32 = 9
+priv const HIT_MOSAIC_INC: u32 = 10
+priv const HIT_MOSAIC_PRESET: u32 = 11
+priv const HIT_TOGGLE_FAST: u32 = 12
+priv const HIT_PICK_MODELS_DIR: u32 = 13
+priv const HIT_RESET_MODELS_DIR: u32 = 14
+priv const HIT_FIELD: u32 = 15
+priv const HIT_SELECT_LANG_TOGGLE: u32 = 16
+priv const HIT_SELECT_LANG_OPT: u32 = 17
+priv const HIT_TOGGLE_PROMPT_EXP: u32 = 18
+priv const HIT_TEST_TRANSLATE: u32 = 19
+priv const HIT_HOTKEY_BOX: u32 = 20
+priv const HIT_HOTKEY_CANCEL: u32 = 21
+priv const HIT_HOTKEY_RESET: u32 = 22
+priv const HIT_TOGGLE_AUTOSTART: u32 = 23
+priv const HIT_OPEN_DATA_DIR: u32 = 24
+priv const HIT_OPEN_LOG_DIR: u32 = 25
+priv const HIT_CHECK_UPDATE: u32 = 26
+priv const HIT_OPEN_UPDATE_URL: u32 = 27
+
+priv const LANG_CODES: [str; 3] = ["zh-CN", "en", "ja"]
+priv const LANG_NAMES: [str; 3] = ["简体中文 (zh-CN)", "English (en)", "日本語 (ja)"]
+priv const STROKE_PRESETS: [u32; 4] = [2u32, 4u32, 6u32, 8u32]
+priv const MOSAIC_PRESETS: [u32; 4] = [8u32, 16u32, 24u32, 32u32]
+
+@derive(Copy)
+priv struct HitRect {
+    kind: u32
+    id: i32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    cursor: u32
+    z: i32
+}
+
+/// Editable single-line UTF-8 text field with caret, selection, clipboard, and CJK IME preedit.
+priv struct FieldEdit {
+    text: str = ""
+    cursor: u64 = 0
+    anchor: u64 = 0
+    preedit: str = ""
+    masked: bool = false
+    placeholder: str = ""
+}
+
+priv fn FieldEdit.make(value: str, placeholder: str, masked: bool) -> FieldEdit {
+    let n = value.len()
+    FieldEdit {
+        text: value.clone(),
+        cursor: n,
+        anchor: n,
+        preedit: "",
+        masked,
+        placeholder: placeholder.clone(),
+    }
+}
+
+priv fn FieldEdit.set_text(mut f: FieldEdit, value: str) {
+    f.text = value.clone()
+    let n = f.text.len()
+    f.cursor = n
+    f.anchor = n
+    f.preedit = ""
+}
+
+priv fn FieldEdit.has_selection(f: FieldEdit) -> bool {
+    f.cursor != f.anchor
+}
+
+priv fn FieldEdit.sel_bounds(f: FieldEdit) -> (u64, u64) {
+    if f.cursor <= f.anchor { (f.cursor, f.anchor) } else { (f.anchor, f.cursor) }
+}
+
+priv fn prev_char_boundary(s: str, byte_pos: u64) -> u64 {
+    if byte_pos == 0u64 { return 0u64 }
+    let pos: u64 = 0
+    let prev: u64 = 0
+    let n = s.len()
+    while pos < byte_pos && pos < n {
+        prev = pos
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0u64 { break }
+        pos += dec.len
+    }
+    prev
+}
+
+priv fn next_char_boundary(s: str, byte_pos: u64) -> u64 {
+    let n = s.len()
+    if byte_pos >= n { return n }
+    let dec = std.text.decode_char(s, byte_pos)
+    if dec.len == 0u64 { return n }
+    let next = byte_pos + dec.len
+    if next > n { n } else { next }
+}
+
+priv fn FieldEdit.delete_selection(mut f: FieldEdit) -> bool {
+    if !f.has_selection() { return false }
+    let (lo, hi) = f.sel_bounds()
+    let n = f.text.len()
+    let before = f.text[0u64..lo].clone()
+    let after = f.text[hi..n].clone()
+    before.push(after)
+    f.text = before
+    f.cursor = lo
+    f.anchor = lo
+    true
+}
+
+priv fn FieldEdit.insert_str(mut f: FieldEdit, ins: str) {
+    let _ = f.delete_selection()
+    let n = f.text.len()
+    let c = if f.cursor > n { n } else { f.cursor }
+    let out = f.text[0u64..c].clone()
+    out.push(ins)
+    out.push(f.text[c..n])
+    f.text = out
+    f.cursor = c + ins.len()
+    f.anchor = f.cursor
+    f.preedit = ""
+}
+
+priv fn FieldEdit.backspace(mut f: FieldEdit) -> bool {
+    if f.delete_selection() { return true }
+    if f.cursor == 0u64 { return false }
+    let prev = prev_char_boundary(f.text, f.cursor)
+    let n = f.text.len()
+    let out = f.text[0u64..prev].clone()
+    out.push(f.text[f.cursor..n])
+    f.text = out
+    f.cursor = prev
+    f.anchor = prev
+    true
+}
+
+priv fn FieldEdit.delete_forward(mut f: FieldEdit) -> bool {
+    if f.delete_selection() { return true }
+    let n = f.text.len()
+    if f.cursor >= n { return false }
+    let next = next_char_boundary(f.text, f.cursor)
+    let out = f.text[0u64..f.cursor].clone()
+    out.push(f.text[next..n])
+    f.text = out
+    f.anchor = f.cursor
+    true
+}
+
+priv fn FieldEdit.move_left(mut f: FieldEdit, keep_sel: bool) {
+    if !keep_sel && f.has_selection() {
+        let (lo, _) = f.sel_bounds()
+        f.cursor = lo
+        f.anchor = lo
+        return
+    }
+    f.cursor = prev_char_boundary(f.text, f.cursor)
+    if !keep_sel { f.anchor = f.cursor }
+}
+
+priv fn FieldEdit.move_right(mut f: FieldEdit, keep_sel: bool) {
+    if !keep_sel && f.has_selection() {
+        let (_, hi) = f.sel_bounds()
+        f.cursor = hi
+        f.anchor = hi
+        return
+    }
+    f.cursor = next_char_boundary(f.text, f.cursor)
+    if !keep_sel { f.anchor = f.cursor }
+}
+
+priv fn FieldEdit.select_all(mut f: FieldEdit) {
+    f.anchor = 0u64
+    f.cursor = f.text.len()
+}
+
+priv fn FieldEdit.selected_text(f: FieldEdit) -> str {
+    if !f.has_selection() { return "" }
+    let (lo, hi) = f.sel_bounds()
+    f.text[lo..hi].clone()
+}
+
+priv fn FieldEdit.display_text(f: FieldEdit) -> str {
+    if f.masked {
+        let out: str = ""
+        for _ in f.text.chars() {
+            out.push("•")
+        }
+        if !f.preedit.is_empty() {
+            for _ in f.preedit.chars() {
+                out.push("•")
+            }
+        }
+        return out
+    }
+    if f.preedit.is_empty() {
+        return f.text.clone()
+    }
+    let n = f.text.len()
+    let c = if f.cursor > n { n } else { f.cursor }
+    let out = f.text[0u64..c].clone()
+    out.push(f.preedit)
+    out.push(f.text[c..n])
+    out
+}
+
+priv fn FieldEdit.display_prefix_to_cursor(f: FieldEdit) -> str {
+    let n = f.text.len()
+    let c = if f.cursor > n { n } else { f.cursor }
+    if f.masked {
+        let out: str = ""
+        for _ in f.text[0u64..c].chars() {
+            out.push("•")
+        }
+        for _ in f.preedit.chars() {
+            out.push("•")
+        }
+        return out
+    }
+    let out = f.text[0u64..c].clone()
+    if !f.preedit.is_empty() {
+        out.push(f.preedit)
+    }
+    out
+}
+
+priv fn encode_scalar_utf8(cp: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    b.to_str() ?? ""
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let pos: u64 = 0
+    let n = s.len()
+    while pos < n {
+        if count == max_chars {
+            let cut = s[0u64..pos].clone()
+            cut.push("…")
+            return cut
+        }
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0u64 { break }
+        pos += dec.len
+        count += 1u64
+    }
+    s.clone()
+}
+
+pub struct SettingsState {
+    pub page: app.settings.Page = .Screenshot
+    pub translate_testing: bool = false
+    pub status: str = ""
+    pub status_error: bool = false
+    pub cfg: core.config.Settings = core.config.Settings {}
+    pub persist_to_disk: bool = true
+
+    win_handle: u64 = 0
+    win_hwnd: u64 = 0
+    win_w: f32 = 920.0
+    win_h: f32 = 660.0
+    dpi: f32 = 1.0
+    scroll_y: f32 = 0.0
+    max_scroll: f32 = 0.0
+    hover_x: f32 = -1.0
+    hover_y: f32 = -1.0
+    last_hover_kind: u32 = 0
+    last_hover_id: i32 = -1
+
+    autostart: bool = false
+    engine_label: str = ""
+    save_dir_display: str = ""
+    data_dir_display: str = ""
+    log_dir_display: str = ""
+
+    recording_slot: i32 = -1
+    open_select: i32 = 0
+    prompt_open: bool = false
+    update_checking: bool = false
+    update_version: str = ""
+    update_url: str = ""
+
+    focused_field: i32 = 0
+    saved_api_key: str = ""
+    f_hex: FieldEdit = FieldEdit {}
+    f_base_url: FieldEdit = FieldEdit {}
+    f_api_key: FieldEdit = FieldEdit {}
+    f_model: FieldEdit = FieldEdit {}
+    f_timeout: FieldEdit = FieldEdit {}
+    f_prompt: FieldEdit = FieldEdit {}
+
+    dl: native_render.DrawList = native_render.DrawList {}
+    hits: Vec<HitRect> = []
+}
+
+pub fn SettingsState.new(move cfg: core.config.Settings) -> app.settings.SettingsState {
+    let s = app.settings.SettingsState {
+        cfg,
+        dl: native_render.DrawList.new(),
+    }
+    s.sync_fields_from_cfg("")
+    s
+}
+
+priv fn SettingsState.sync_fields_from_cfg(mut s: app.settings.SettingsState, api_key: str) {
+    s.f_hex = FieldEdit.make(s.cfg.screenshot.annotation.stroke_color, "#FA3C3C", false)
+    s.f_base_url = FieldEdit.make(s.cfg.translation.base_url, "https://api.openai.com/v1", false)
+    s.f_api_key = FieldEdit.make(api_key, "sk-...", true)
+    s.f_model = FieldEdit.make(s.cfg.translation.model, "gpt-4o-mini", false)
+    s.f_timeout = FieldEdit.make("${s.cfg.translation.timeout_seconds}", "30", false)
+    s.f_prompt = FieldEdit.make(s.cfg.translation.prompt, "使用内置提示词", false)
+    s.saved_api_key = api_key.clone()
+}
+
+priv fn SettingsState.refresh_system_info(mut s: app.settings.SettingsState) needs {
+    native_sys.platform.PlatformSys,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    s.autostart = native_sys.platform.PlatformSys.autostart_get() != 0i32
+    let pics = native_sys.platform.known_folder(native_sys.platform.FOLDER_PICTURES)
+    s.save_dir_display = core.config.resolve_save_dir(s.cfg, pics)
+
+    let local_app = native_sys.platform.known_folder(native_sys.platform.FOLDER_LOCAL_APPDATA)
+    s.data_dir_display = core.config.join_win_path(local_app, "Zshot")
+    s.log_dir_display = core.config.join_win_path(s.data_dir_display, "logs")
+
+    let exe_dir = native_sys.platform.known_folder(native_sys.platform.FOLDER_EXE_DIR)
+    let dir_opt = ai.ocr_engine.resolve_models_dir_with_exe(s.cfg.ocr.models_dir, exe_dir)
+    let eng: Option<str> = if dir_opt is .Some(dir) {
+        ai.ocr_engine.active_engine(s.cfg.ocr.fast, dir)
+    } else {
+        .None
+    }
+    s.engine_label = eng ?? ""
+}
+
+priv fn SettingsState.set_ok(mut s: app.settings.SettingsState, msg: str) {
+    s.status = msg.clone()
+    s.status_error = false
+}
+
+priv fn SettingsState.set_err(mut s: app.settings.SettingsState, msg: str) {
+    s.status = msg.clone()
+    s.status_error = true
+}
+
+priv fn SettingsState.clear_status(mut s: app.settings.SettingsState) {
+    s.status = ""
+    s.status_error = false
+}
+
+priv fn SettingsState.persist_cfg(mut s: app.settings.SettingsState) needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    if !s.persist_to_disk {
+        s.clear_status()
+        return
+    }
+    let err_msg: str = try {
+        core.config.save_settings(s.cfg)?
+        ""
+    } catch {
+        core.error.ZshotError { msg } => msg
+    }
+    if err_msg.is_empty() {
+        s.clear_status()
+    } else {
+        s.set_err("设置保存失败：$err_msg")
+    }
+}
+
+priv fn SettingsState.commit_api_key(mut s: app.settings.SettingsState) needs { native_ai.net.NetSys } {
+    let key = s.f_api_key.text.trim()
+    if key == s.saved_api_key {
+        return
+    }
+    if ai.translate.save_api_key(key) {
+        s.saved_api_key = key
+        s.set_ok("API Key 已保存到 Windows 凭据管理器")
+    } else {
+        s.set_err("API Key 保存失败")
+    }
+}
+
+pub fn SettingsState.is_open(s: app.settings.SettingsState) -> bool {
+    s.win_handle != 0u64
+}
+
+pub fn SettingsState.hwnd(s: app.settings.SettingsState) -> u64 {
+    s.win_hwnd
+}
+
+priv fn scaled_window_dims(dpi: f32, screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
+    let eff_dpi = if dpi < 0.75f32 { 1.0f32 } else if dpi > 3.0f32 { 3.0f32 } else { dpi }
+    let sw = (WIN_DEFAULT_W.to_f32() * eff_dpi + 0.5f32).to_i32()
+    let sh = (WIN_DEFAULT_H.to_f32() * eff_dpi + 0.5f32).to_i32()
+    let smin_w = (WIN_MIN_W.to_f32() * eff_dpi + 0.5f32).to_i32()
+    let smin_h = (WIN_MIN_H.to_f32() * eff_dpi + 0.5f32).to_i32()
+    if screen_w > 80i32 {
+        let max_w = screen_w - 40i32
+        if sw > max_w { sw = max_w }
+        if sw < 320i32 { sw = 320i32 }
+    }
+    if screen_h > 120i32 {
+        let max_h = screen_h - 80i32
+        if sh > max_h { sh = max_h }
+        if sh < 240i32 { sh = 240i32 }
+    }
+    if smin_w > sw { smin_w = sw }
+    if smin_h > sh { smin_h = sh }
+    (sw, sh, smin_w, smin_h)
+}
+
+pub fn SettingsState.open(
+    mut s: app.settings.SettingsState,
+    ren: u64,
+    cfg: core.config.Settings,
+) needs {
+    native_render.RenderSys,
+    native_sys.platform.PlatformSys,
+    native_ai.net.NetSys,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    s.cfg = cfg.clone()
+    let key = ai.translate.load_api_key()
+    s.sync_fields_from_cfg(key)
+    s.refresh_system_info()
+
+    if s.win_handle != 0u64 {
+        native_render.RenderSys.settings_focus(s.win_handle)
+        s.render(ren)
+        return
+    }
+
+    let handle = native_render.RenderSys.settings_open(ren, WIN_DEFAULT_W, WIN_DEFAULT_H, WIN_MIN_W, WIN_MIN_H)
+    if handle == 0u64 {
+        return
+    }
+    let raw_dpi = native_render.RenderSys.win_dpi_scale(handle)
+    let dpi = if raw_dpi < 0.75f32 { 1.0f32 } else if raw_dpi > 3.0f32 { 3.0f32 } else { raw_dpi }
+    let eff_w = WIN_DEFAULT_W
+    let eff_h = WIN_DEFAULT_H
+    if dpi > 1.01f32 {
+        let vs = native_sys.platform.PlatformSys.virtual_screen()
+        let (sw, sh, smin_w, smin_h) = scaled_window_dims(dpi, vs.w, vs.h)
+        native_render.RenderSys.settings_close(ren, handle)
+        let h2 = native_render.RenderSys.settings_open(ren, sw, sh, smin_w, smin_h)
+        if h2 == 0u64 {
+            return
+        }
+        handle = h2
+        eff_w = sw
+        eff_h = sh
+        let raw_dpi2 = native_render.RenderSys.win_dpi_scale(handle)
+        if raw_dpi2 >= 0.75f32 && raw_dpi2 <= 3.0f32 {
+            dpi = raw_dpi2
+        }
+    }
+    s.win_handle = handle
+    s.win_hwnd = native_render.RenderSys.settings_hwnd(handle)
+    s.win_w = eff_w.to_f32()
+    s.win_h = eff_h.to_f32()
+    s.dpi = dpi
+    s.scroll_y = 0.0f32
+    s.open_select = SELECT_NONE
+    s.focused_field = FIELD_NONE
+    s.recording_slot = -1i32
+    s.hover_x = -1.0f32
+    s.hover_y = -1.0f32
+    s.last_hover_kind = 0u32
+    s.last_hover_id = -1i32
+    s.clear_status()
+    s.render(ren)
+}
+
+pub fn SettingsState.close(mut s: app.settings.SettingsState, ren: u64) needs {
+    native_render.RenderSys,
+} {
+    if s.win_handle != 0u64 {
+        native_render.RenderSys.settings_close(ren, s.win_handle)
+        s.win_handle = 0u64
+        s.win_hwnd = 0u64
+    }
+    s.recording_slot = -1i32
+    s.open_select = SELECT_NONE
+    s.focused_field = FIELD_NONE
+}
+
+// --- Hotkey Recording Helpers ---
+
+priv fn slot_name(slot: i32) -> str {
+    match slot {
+        0i32 => "区域截图"
+        1i32 => "仅复制"
+        2i32 => "全屏截图"
+        _ => "另一项"
+    }
+}
+
+priv fn SettingsState.slot_stored_str(s: app.settings.SettingsState, slot: i32) -> str {
+    match slot {
+        0i32 => s.cfg.hotkeys.region_key.clone()
+        1i32 => s.cfg.hotkeys.copy_only.clone()
+        2i32 => s.cfg.hotkeys.fullscreen.clone()
+        _ => ""
+    }
+}
+
+priv fn SettingsState.slot_display_text(s: app.settings.SettingsState, slot: i32) -> str {
+    if s.recording_slot == slot {
+        return "请按键… (Esc 取消)"
+    }
+    let stored = s.slot_stored_str(slot)
+    if core.hotkey.parse(stored) is .Some(h) {
+        core.hotkey.format(h)
+    } else {
+        "未设置"
+    }
+}
+
+/// Receives a packed `(mods << 16) | vk` hotkey from the platform recording hook (`0` = cancelled via Esc).
+pub fn SettingsState.on_hotkey_recorded(
+    mut s: app.settings.SettingsState,
+    packed: u64,
+    ren: u64,
+) -> app.settings.SettingsAction needs {
+    native_render.RenderSys,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let slot = s.recording_slot
+    s.recording_slot = -1i32
+    if slot < 0i32 || slot > 2i32 {
+        return .StopRecordHotkey
+    }
+    if packed == 0u64 {
+        s.clear_status()
+        s.render(ren)
+        return .StopRecordHotkey
+    }
+
+    let hk = core.hotkey.unpack_hotkey(packed)
+    if hk.is_empty() {
+        s.clear_status()
+        s.render(ren)
+        return .StopRecordHotkey
+    }
+
+    let text = core.hotkey.format(hk)
+    // Reject duplicates across the 3 hotkey actions.
+    for other in 0i32..3i32 {
+        if other == slot { continue }
+        if core.hotkey.parse(s.slot_stored_str(other)) is .Some(existing) {
+            if existing == hk {
+                s.set_err("$text 已被「${slot_name(other)}」占用")
+                s.render(ren)
+                return .StopRecordHotkey
+            }
+        }
+    }
+
+    match slot {
+        0i32 => s.cfg.hotkeys.region_key = text.clone()
+        1i32 => s.cfg.hotkeys.copy_only = text.clone()
+        2i32 => s.cfg.hotkeys.fullscreen = text.clone()
+        _ => {}
+    }
+    s.persist_cfg()
+    if !s.status_error {
+        s.set_ok("已设为 $text")
+    }
+    s.render(ren)
+    .HotkeysChanged { cfg: s.cfg.clone() }
+}
+
+// --- Active Field Dispatch & Config Synchronization ---
+
+priv fn SettingsState.apply_focused_field_to_cfg(mut s: app.settings.SettingsState) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    match s.focused_field {
+        FIELD_HEX_COLOR => {
+            if core.config.parse_hex_color(s.f_hex.text) is .Some(argb) {
+                let norm = core.config.format_hex_color(argb)
+                if s.cfg.screenshot.annotation.stroke_color != norm {
+                    s.cfg.screenshot.annotation.stroke_color = norm
+                    s.persist_cfg()
+                    return true
+                }
+            }
+            false
+        }
+        FIELD_BASE_URL => {
+            if s.cfg.translation.base_url != s.f_base_url.text {
+                s.cfg.translation.base_url = s.f_base_url.text.clone()
+                s.persist_cfg()
+                if !s.status_error { s.set_ok("已自动保存") }
+                return true
+            }
+            false
+        }
+        FIELD_MODEL => {
+            if s.cfg.translation.model != s.f_model.text {
+                s.cfg.translation.model = s.f_model.text.clone()
+                s.persist_cfg()
+                if !s.status_error { s.set_ok("已自动保存") }
+                return true
+            }
+            false
+        }
+        FIELD_TIMEOUT => {
+            let parsed_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(s.f_timeout.text.trim())?)
+            } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if parsed_opt is .Some(v) {
+                let clamped: u32 = if v < 5u64 { 5u32 } else if v > 300u64 { 300u32 } else { v.to_u32() }
+                if s.cfg.translation.timeout_seconds != clamped {
+                    s.cfg.translation.timeout_seconds = clamped
+                    s.persist_cfg()
+                    if !s.status_error { s.set_ok("已自动保存") }
+                    return true
+                }
+            }
+            false
+        }
+        FIELD_PROMPT => {
+            if s.cfg.translation.prompt != s.f_prompt.text {
+                s.cfg.translation.prompt = s.f_prompt.text.clone()
+                s.persist_cfg()
+                if !s.status_error { s.set_ok("已自动保存") }
+                return true
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn SettingsState.focus_field(
+    mut s: app.settings.SettingsState,
+    new_field: i32,
+) needs { native_ai.net.NetSys } {
+    if s.focused_field == new_field {
+        return
+    }
+    // Blurring API key commits it to Windows PasswordVault.
+    if s.focused_field == FIELD_API_KEY {
+        s.commit_api_key()
+    }
+    s.focused_field = new_field
+}
+
+priv fn edit_field_char(mut f: FieldEdit, cp: u32) {
+    let ch = encode_scalar_utf8(cp)
+    if !ch.is_empty() {
+        f.insert_str(ch)
+    }
+}
+
+priv fn edit_field_key(
+    mut f: FieldEdit,
+    vk: u32,
+    mods: u32,
+) -> (bool, bool) needs { native_sys.platform.PlatformSys } {
+    let ctrl = (mods & native_render.UI_MOD_CTRL) != 0u32
+    let shift = (mods & native_render.UI_MOD_SHIFT) != 0u32
+
+    if ctrl {
+        if vk == 0x41u32 { // Ctrl+A
+            f.select_all()
+            return (false, true)
+        }
+        if vk == 0x43u32 { // Ctrl+C
+            if !f.masked {
+                let sel = f.selected_text()
+                if !sel.is_empty() {
+                    let _ = native_sys.platform.PlatformSys.clipboard_set_text(sel)
+                }
+            }
+            return (false, false)
+        }
+        if vk == 0x58u32 { // Ctrl+X
+            if !f.masked {
+                let sel = f.selected_text()
+                if !sel.is_empty() {
+                    let _ = native_sys.platform.PlatformSys.clipboard_set_text(sel)
+                    let _ = f.delete_selection()
+                    return (true, true)
+                }
+            }
+            return (false, false)
+        }
+        if vk == 0x56u32 { // Ctrl+V
+            let clip = native_sys.platform.clipboard_read_text()
+            if !clip.is_empty() {
+                // Single-line field: strip CR/LF.
+                let clean = clip.replace("\r", "").replace("\n", " ")
+                f.insert_str(clean)
+                return (true, true)
+            }
+            return (false, false)
+        }
+        return (false, false)
+    }
+
+    match vk {
+        0x08u32 => { // Backspace
+            let changed = f.backspace()
+            (changed, changed)
+        }
+        0x2Eu32 => { // Delete
+            let changed = f.delete_forward()
+            (changed, changed)
+        }
+        0x25u32 => { // Left
+            f.move_left(shift)
+            (false, true)
+        }
+        0x27u32 => { // Right
+            f.move_right(shift)
+            (false, true)
+        }
+        0x24u32 => { // Home
+            f.cursor = 0u64
+            if !shift { f.anchor = 0u64 }
+            (false, true)
+        }
+        0x23u32 => { // End
+            f.cursor = f.text.len()
+            if !shift { f.anchor = f.cursor }
+            (false, true)
+        }
+        _ => (false, false)
+    }
+}
+
+priv fn SettingsState.dispatch_char(mut s: app.settings.SettingsState, cp: u32) -> bool {
+    match s.focused_field {
+        FIELD_HEX_COLOR => { edit_field_char(mut s.f_hex, cp); true }
+        FIELD_BASE_URL => { edit_field_char(mut s.f_base_url, cp); true }
+        FIELD_API_KEY => { edit_field_char(mut s.f_api_key, cp); true }
+        FIELD_MODEL => { edit_field_char(mut s.f_model, cp); true }
+        FIELD_TIMEOUT => {
+            if cp >= 48u32 && cp <= 57u32 {
+                edit_field_char(mut s.f_timeout, cp)
+                true
+            } else {
+                false
+            }
+        }
+        FIELD_PROMPT => { edit_field_char(mut s.f_prompt, cp); true }
+        _ => false
+    }
+}
+
+priv fn SettingsState.dispatch_ime_preedit(mut s: app.settings.SettingsState, pre: str) -> bool {
+    match s.focused_field {
+        FIELD_HEX_COLOR => { s.f_hex.preedit = pre.clone(); true }
+        FIELD_BASE_URL => { s.f_base_url.preedit = pre.clone(); true }
+        FIELD_API_KEY => { s.f_api_key.preedit = pre.clone(); true }
+        FIELD_MODEL => { s.f_model.preedit = pre.clone(); true }
+        FIELD_TIMEOUT => { s.f_timeout.preedit = pre.clone(); true }
+        FIELD_PROMPT => { s.f_prompt.preedit = pre.clone(); true }
+        _ => false
+    }
+}
+
+priv fn SettingsState.dispatch_ime_commit(mut s: app.settings.SettingsState, committed: str) -> bool {
+    match s.focused_field {
+        FIELD_HEX_COLOR => { s.f_hex.insert_str(committed); true }
+        FIELD_BASE_URL => { s.f_base_url.insert_str(committed); true }
+        FIELD_API_KEY => { s.f_api_key.insert_str(committed); true }
+        FIELD_MODEL => { s.f_model.insert_str(committed); true }
+        FIELD_TIMEOUT => { s.f_timeout.insert_str(committed); true }
+        FIELD_PROMPT => { s.f_prompt.insert_str(committed); true }
+        _ => false
+    }
+}
+
+priv fn SettingsState.dispatch_key(
+    mut s: app.settings.SettingsState,
+    vk: u32,
+    mods: u32,
+) -> (bool, bool) needs { native_sys.platform.PlatformSys } {
+    match s.focused_field {
+        FIELD_HEX_COLOR => edit_field_key(mut s.f_hex, vk, mods)
+        FIELD_BASE_URL => edit_field_key(mut s.f_base_url, vk, mods)
+        FIELD_API_KEY => edit_field_key(mut s.f_api_key, vk, mods)
+        FIELD_MODEL => edit_field_key(mut s.f_model, vk, mods)
+        FIELD_TIMEOUT => edit_field_key(mut s.f_timeout, vk, mods)
+        FIELD_PROMPT => edit_field_key(mut s.f_prompt, vk, mods)
+        _ => (false, false)
+    }
+}
+
+priv fn SettingsState.select_all_focused(mut s: app.settings.SettingsState) {
+    match s.focused_field {
+        FIELD_HEX_COLOR => s.f_hex.select_all()
+        FIELD_BASE_URL => s.f_base_url.select_all()
+        FIELD_API_KEY => s.f_api_key.select_all()
+        FIELD_MODEL => s.f_model.select_all()
+        FIELD_TIMEOUT => s.f_timeout.select_all()
+        FIELD_PROMPT => s.f_prompt.select_all()
+        _ => {}
+    }
+}
+
+// --- Settings Actions (Toolbar, Swatches, Steppers, Translate Test, Update Check) ---
+
+priv fn SettingsState.toggle_toolbar_item(mut s: app.settings.SettingsState, id: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    if !editor.toolbar.is_customizable(id) || id == editor.toolbar.COMPLETE || id == editor.toolbar.CANCEL {
+        return
+    }
+    let next: Vec<str> = []
+    let found = false
+    for i in 0u64..s.cfg.screenshot.hidden_toolbar_items.len() {
+        let item = s.cfg.screenshot.hidden_toolbar_items[i]
+        if item == id {
+            found = true
+        } else {
+            next.push(item.clone())
+        }
+    }
+    if !found {
+        next.push(id.clone())
+    }
+    s.cfg.screenshot.hidden_toolbar_items = next
+    s.persist_cfg()
+}
+
+priv fn SettingsState.set_stroke_width(mut s: app.settings.SettingsState, w: f32) needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let clamped = if w < 1.0f32 { 1.0f32 } else if w > 20.0f32 { 20.0f32 } else { w }
+    if std.f32.abs(s.cfg.screenshot.annotation.stroke_width - clamped) > 0.01f32 {
+        s.cfg.screenshot.annotation.stroke_width = clamped
+        s.persist_cfg()
+    }
+}
+
+priv fn SettingsState.set_mosaic_block(mut s: app.settings.SettingsState, b: u32) needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let clamped = if b < 4u32 { 4u32 } else if b > 64u32 { 64u32 } else { b }
+    if s.cfg.screenshot.annotation.mosaic_block != clamped {
+        s.cfg.screenshot.annotation.mosaic_block = clamped
+        s.persist_cfg()
+    }
+}
+
+priv fn SettingsState.run_translate_test(
+    mut s: app.settings.SettingsState,
+    ren: u64,
+) needs { native_render.RenderSys, native_ai.net.NetSys } {
+    if s.translate_testing { return }
+    s.clear_status()
+    s.commit_api_key()
+    if s.status_error {
+        s.render(ren)
+        return
+    }
+    s.translate_testing = true
+    s.set_ok("正在测试连接…")
+    s.render(ren)
+
+    let key = s.f_api_key.text.trim()
+    let res_msg = try {
+        let out = ai.translate.test_connection(s.cfg.translation, key)?
+        let sample = truncate_chars(out, 40u64)
+        s.set_ok("连接成功：Hello → $sample")
+        true
+    } catch {
+        core.error.ZshotError { msg } => {
+            s.set_err("测试失败：$msg")
+            false
+        }
+    }
+    let _ = res_msg
+    s.translate_testing = false
+    s.render(ren)
+}
+
+priv fn SettingsState.run_update_check(
+    mut s: app.settings.SettingsState,
+    ren: u64,
+) needs { native_render.RenderSys, native_ai.net.NetSys } {
+    if s.update_checking { return }
+    s.update_checking = true
+    s.set_ok("正在检查更新…")
+    s.render(ren)
+
+    let ok = try {
+        let rel = ai.update.check_latest()?
+        if ai.update.is_newer(ai.update.APP_VERSION, rel.version) {
+            s.update_version = rel.version.clone()
+            s.update_url = rel.url.clone()
+            s.set_ok("发现新版本 v${rel.version}")
+        } else {
+            s.update_version = ""
+            s.update_url = ""
+            s.set_ok("当前已是最新版本")
+        }
+        true
+    } catch {
+        core.error.ZshotError { msg } => {
+            s.set_err("检查更新失败：$msg")
+            false
+        }
+    }
+    let _ = ok
+    s.update_checking = false
+    s.render(ren)
+}
+
+// --- Hit-Testing ---
+
+priv fn SettingsState.hit_test(s: app.settings.SettingsState, x: f32, y: f32) -> Option<HitRect> {
+    let best_i: i64 = -1
+    let best_z: i32 = -1000
+    for i in 0u64..s.hits.len() {
+        let r = s.hits[i]
+        if x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h {
+            if r.z >= best_z {
+                best_z = r.z
+                best_i = i.to_i64()
+            }
+        }
+    }
+    if best_i >= 0i64 {
+        .Some(s.hits[best_i.to_u64()])
+    } else {
+        .None
+    }
+}
+
+// --- Event Handling ---
+
+pub fn SettingsState.handle_render_event(
+    mut s: app.settings.SettingsState,
+    ev: native_render.UiEvent,
+    ren: u64,
+) -> app.settings.SettingsAction needs {
+    native_render.RenderSys,
+    native_sys.platform.PlatformSys,
+    native_ai.net.NetSys,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    if !s.is_open() {
+        return .None
+    }
+    if ev.win_handle != 0u64 && ev.win_handle != s.win_handle {
+        return .None
+    }
+
+    match ev.kind {
+        native_render.UI_EV_CLOSE => {
+            if s.focused_field == FIELD_API_KEY {
+                s.commit_api_key()
+            }
+            s.close(ren)
+            return .Closed
+        }
+
+        native_render.UI_EV_RESIZE => {
+            if ev.data1 > 0i64 && ev.data2 > 0i64 {
+                s.win_w = ev.data1.to_f32()
+                s.win_h = ev.data2.to_f32()
+                let raw_dpi = native_render.RenderSys.win_dpi_scale(s.win_handle)
+                if raw_dpi >= 0.75f32 && raw_dpi <= 3.0f32 {
+                    s.dpi = raw_dpi
+                }
+                s.render(ren)
+            }
+            return .None
+        }
+
+        native_render.UI_EV_FOCUS => {
+            if ev.data1 == 0i64 {
+                // Window lost focus: commit API key cleanly.
+                if s.focused_field == FIELD_API_KEY {
+                    s.commit_api_key()
+                    s.render(ren)
+                }
+            }
+            return .None
+        }
+
+        native_render.UI_EV_WHEEL => {
+            let delta = ev.data1.to_f32()
+            let step = (delta / 120.0f32) * 48.0f32
+            let next = s.scroll_y - step
+            if next < 0.0f32 { next = 0.0f32 }
+            if next > s.max_scroll { next = s.max_scroll }
+            if std.f32.abs(next - s.scroll_y) > 0.5f32 {
+                s.scroll_y = next
+                s.open_select = SELECT_NONE
+                s.render(ren)
+            }
+            return .None
+        }
+
+        native_render.UI_EV_MOUSE_MOVE => {
+            let lx = ev.x / s.dpi
+            let ly = ev.y / s.dpi
+            s.hover_x = lx
+            s.hover_y = ly
+            let (hk, hi, cur) = if s.hit_test(lx, ly) is .Some(h) {
+                (h.kind, h.id, h.cursor)
+            } else {
+                (0u32, -1i32, native_render.CURSOR_ARROW)
+            }
+            native_render.RenderSys.settings_set_cursor(s.win_handle, cur)
+            if hk != s.last_hover_kind || hi != s.last_hover_id {
+                s.last_hover_kind = hk
+                s.last_hover_id = hi
+                s.render(ren)
+            }
+            return .None
+        }
+
+        native_render.UI_EV_MOUSE_DBLCLK => {
+            if ev.button == 0u32 {
+                let lx = ev.x / s.dpi
+                let ly = ev.y / s.dpi
+                if s.hit_test(lx, ly) is .Some(hit) {
+                    if hit.kind == HIT_FIELD {
+                        s.focus_field(hit.id)
+                        s.select_all_focused()
+                        s.render(ren)
+                    }
+                }
+            }
+            return .None
+        }
+
+        native_render.UI_EV_MOUSE_DOWN => {
+            if ev.button != 0u32 {
+                return .None
+            }
+            let lx = ev.x / s.dpi
+            let ly = ev.y / s.dpi
+            return s.handle_click(lx, ly, ren)
+        }
+
+        native_render.UI_EV_KEY_DOWN => {
+            let vk = ev.data1.to_u32()
+            if vk == 0x1Bu32 { // Esc
+                if s.recording_slot >= 0i32 {
+                    s.recording_slot = -1i32
+                    s.clear_status()
+                    s.render(ren)
+                    return .StopRecordHotkey
+                }
+                if s.open_select != SELECT_NONE {
+                    s.open_select = SELECT_NONE
+                    s.render(ren)
+                    return .None
+                }
+                if s.focused_field != FIELD_NONE {
+                    s.focus_field(FIELD_NONE)
+                    s.render(ren)
+                    return .None
+                }
+                return .None
+            }
+            if vk == 0x0Du32 { // Enter
+                if s.focused_field != FIELD_NONE {
+                    let changed = s.apply_focused_field_to_cfg()
+                    s.focus_field(FIELD_NONE)
+                    s.render(ren)
+                    if changed { return .SettingsChanged { cfg: s.cfg.clone() } }
+                }
+                return .None
+            }
+            if s.focused_field != FIELD_NONE {
+                let (text_changed, visual_changed) = s.dispatch_key(vk, ev.mods)
+                let cfg_changed = if text_changed { s.apply_focused_field_to_cfg() } else { false }
+                if text_changed || visual_changed {
+                    s.render(ren)
+                }
+                if cfg_changed {
+                    return .SettingsChanged { cfg: s.cfg.clone() }
+                }
+            }
+            return .None
+        }
+
+        native_render.UI_EV_CHAR => {
+            if s.focused_field != FIELD_NONE && (ev.mods & native_render.UI_MOD_CTRL) == 0u32 {
+                let cp = ev.data1.to_u32()
+                if s.dispatch_char(cp) {
+                    let cfg_changed = s.apply_focused_field_to_cfg()
+                    s.render(ren)
+                    if cfg_changed {
+                        return .SettingsChanged { cfg: s.cfg.clone() }
+                    }
+                }
+            }
+            return .None
+        }
+
+        native_render.UI_EV_IME_PREEDIT => {
+            if s.focused_field != FIELD_NONE {
+                let buf: [u8; 512] = [0u8; 512]
+                let n = native_render.RenderSys.ime_preedit(ren, mut buf)
+                let pre = if n > 0u64 { std.text.from_utf8_slice(buf[0u64..n]) ?? "" } else { "" }
+                if s.dispatch_ime_preedit(pre) {
+                    s.render(ren)
+                }
+            }
+            return .None
+        }
+
+        native_render.UI_EV_IME_COMMIT => {
+            if s.focused_field != FIELD_NONE {
+                let buf: [u8; 512] = [0u8; 512]
+                let n = native_render.RenderSys.ime_commit(ren, mut buf)
+                if n > 0u64 {
+                    let committed = std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+                    if !committed.is_empty() && s.dispatch_ime_commit(committed) {
+                        let cfg_changed = s.apply_focused_field_to_cfg()
+                        s.render(ren)
+                        if cfg_changed {
+                            return .SettingsChanged { cfg: s.cfg.clone() }
+                        }
+                    }
+                }
+            }
+            return .None
+        }
+
+        _ => .None
+    }
+}
+
+priv fn SettingsState.handle_click(
+    mut s: app.settings.SettingsState,
+    lx: f32,
+    ly: f32,
+    ren: u64,
+) -> app.settings.SettingsAction needs {
+    native_render.RenderSys,
+    native_sys.platform.PlatformSys,
+    native_ai.net.NetSys,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let hit_opt = s.hit_test(lx, ly)
+    let .Some(hit) = hit_opt else {
+        let need_redraw = s.open_select != SELECT_NONE || s.focused_field != FIELD_NONE
+        s.open_select = SELECT_NONE
+        s.focus_field(FIELD_NONE)
+        if need_redraw { s.render(ren) }
+        return .None
+    }
+
+    if hit.kind != HIT_FIELD {
+        s.focus_field(FIELD_NONE)
+    }
+    if hit.kind != HIT_SELECT_LANG_TOGGLE && hit.kind != HIT_SELECT_LANG_OPT {
+        s.open_select = SELECT_NONE
+    }
+
+    match hit.kind {
+        HIT_NAV => {
+            let next_page = match hit.id {
+                0i32 => app.settings.Page.Screenshot
+                1i32 => app.settings.Page.OcrTranslate
+                2i32 => app.settings.Page.Hotkeys
+                _ => app.settings.Page.General
+            }
+            let stop_rec = s.recording_slot >= 0i32
+            if stop_rec { s.recording_slot = -1i32 }
+            s.page = next_page
+            s.scroll_y = 0.0f32
+            s.clear_status()
+            s.render(ren)
+            if stop_rec { return .StopRecordHotkey }
+            .None
+        }
+
+        HIT_PICK_SAVE_DIR => {
+            let buf: [u8; 1024] = [0u8; 1024]
+            let n = native_sys.platform.PlatformSys.pick_folder(s.win_hwnd, s.save_dir_display, mut buf)
+            if n > 0u64 {
+                let picked = std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+                if !picked.is_empty() {
+                    s.cfg.screenshot.save_dir = .Some(picked.clone())
+                    s.save_dir_display = picked
+                    s.persist_cfg()
+                    if !s.status_error { s.set_ok("保存位置已更新") }
+                    s.render(ren)
+                    return .SettingsChanged { cfg: s.cfg.clone() }
+                }
+            }
+            .None
+        }
+
+        HIT_OPEN_SAVE_DIR => {
+            if !s.save_dir_display.is_empty() {
+                let _ = native_sys.platform.PlatformSys.shell_open(s.save_dir_display)
+            }
+            .None
+        }
+
+        HIT_TOGGLE_TOOLBAR => {
+            let idx = hit.id.to_u64()
+            if idx < 17u64 {
+                let id_str = editor.toolbar.PHASE1_ITEMS[idx]
+                s.toggle_toolbar_item(id_str)
+                s.render(ren)
+                return .SettingsChanged { cfg: s.cfg.clone() }
+            }
+            .None
+        }
+
+        HIT_SWATCH => {
+            let idx = hit.id.to_u64()
+            if idx < editor.theme.SWATCH_COUNT {
+                let hex = editor.theme.SWATCH_HEX[idx]
+                s.cfg.screenshot.annotation.stroke_color = hex.clone()
+                s.f_hex.set_text(hex)
+                s.persist_cfg()
+                s.render(ren)
+                return .SettingsChanged { cfg: s.cfg.clone() }
+            }
+            .None
+        }
+
+        HIT_STROKE_DEC => {
+            s.set_stroke_width(s.cfg.screenshot.annotation.stroke_width - 1.0f32)
+            s.render(ren)
+            .SettingsChanged { cfg: s.cfg.clone() }
+        }
+
+        HIT_STROKE_INC => {
+            s.set_stroke_width(s.cfg.screenshot.annotation.stroke_width + 1.0f32)
+            s.render(ren)
+            .SettingsChanged { cfg: s.cfg.clone() }
+        }
+
+        HIT_STROKE_PRESET => {
+            s.set_stroke_width(hit.id.to_f32())
+            s.render(ren)
+            .SettingsChanged { cfg: s.cfg.clone() }
+        }
+
+        HIT_MOSAIC_DEC => {
+            let cur = s.cfg.screenshot.annotation.mosaic_block
+            let next = if cur > 8u32 { cur - 4u32 } else { 4u32 }
+            s.set_mosaic_block(next)
+            s.render(ren)
+            .SettingsChanged { cfg: s.cfg.clone() }
+        }
+
+        HIT_MOSAIC_INC => {
+            s.set_mosaic_block(s.cfg.screenshot.annotation.mosaic_block + 4u32)
+            s.render(ren)
+            .SettingsChanged { cfg: s.cfg.clone() }
+        }
+
+        HIT_MOSAIC_PRESET => {
+            s.set_mosaic_block(hit.id.to_u32())
+            s.render(ren)
+            .SettingsChanged { cfg: s.cfg.clone() }
+        }
+
+        HIT_TOGGLE_FAST => {
+            s.cfg.ocr.fast = !s.cfg.ocr.fast
+            s.persist_cfg()
+            s.refresh_system_info()
+            s.render(ren)
+            .SettingsChanged { cfg: s.cfg.clone() }
+        }
+
+        HIT_PICK_MODELS_DIR => {
+            let init_dir = s.cfg.ocr.models_dir ?? ""
+            let buf: [u8; 1024] = [0u8; 1024]
+            let n = native_sys.platform.PlatformSys.pick_folder(s.win_hwnd, init_dir, mut buf)
+            if n > 0u64 {
+                let picked = std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+                if !picked.is_empty() {
+                    s.cfg.ocr.models_dir = .Some(picked)
+                    s.persist_cfg()
+                    s.refresh_system_info()
+                    s.render(ren)
+                    return .SettingsChanged { cfg: s.cfg.clone() }
+                }
+            }
+            .None
+        }
+
+        HIT_RESET_MODELS_DIR => {
+            s.cfg.ocr.models_dir = .None
+            s.persist_cfg()
+            s.refresh_system_info()
+            s.render(ren)
+            .SettingsChanged { cfg: s.cfg.clone() }
+        }
+
+        HIT_FIELD => {
+            s.focus_field(hit.id)
+            if s.win_handle != 0u64 {
+                let ix = ((hit.x + 8.0f32) * s.dpi).to_i32()
+                let iy = ((hit.y + hit.h) * s.dpi).to_i32()
+                native_render.RenderSys.settings_set_ime_pos(s.win_handle, ix, iy)
+            }
+            s.render(ren)
+            .None
+        }
+
+        HIT_SELECT_LANG_TOGGLE => {
+            s.open_select = if s.open_select == SELECT_LANGUAGE { SELECT_NONE } else { SELECT_LANGUAGE }
+            s.render(ren)
+            .None
+        }
+
+        HIT_SELECT_LANG_OPT => {
+            s.open_select = SELECT_NONE
+            let idx = hit.id.to_u64()
+            if idx < 3u64 {
+                let code = LANG_CODES[idx]
+                if s.cfg.translation.target_language != code {
+                    s.cfg.translation.target_language = code.clone()
+                    s.persist_cfg()
+                    s.render(ren)
+                    return .SettingsChanged { cfg: s.cfg.clone() }
+                }
+            }
+            s.render(ren)
+            .None
+        }
+
+        HIT_TOGGLE_PROMPT_EXP => {
+            s.prompt_open = !s.prompt_open
+            s.render(ren)
+            .None
+        }
+
+        HIT_TEST_TRANSLATE => {
+            s.run_translate_test(ren)
+            .None
+        }
+
+        HIT_HOTKEY_BOX => {
+            let slot = hit.id
+            if s.recording_slot == slot {
+                s.recording_slot = -1i32
+                s.clear_status()
+                s.render(ren)
+                return .StopRecordHotkey
+            }
+            s.recording_slot = slot
+            s.set_ok("请按下新的组合键 (Esc 取消)")
+            s.render(ren)
+            .StartRecordHotkey { slot }
+        }
+
+        HIT_HOTKEY_CANCEL => {
+            s.recording_slot = -1i32
+            s.clear_status()
+            s.render(ren)
+            .StopRecordHotkey
+        }
+
+        HIT_HOTKEY_RESET => {
+            s.recording_slot = -1i32
+            s.cfg.hotkeys = core.config.HotkeysConfig {}
+            s.persist_cfg()
+            if !s.status_error { s.set_ok("已恢复默认快捷键") }
+            s.render(ren)
+            .HotkeysChanged { cfg: s.cfg.clone() }
+        }
+
+        HIT_TOGGLE_AUTOSTART => {
+            let want = if s.autostart { 0i32 } else { 1i32 }
+            let ok = native_sys.platform.PlatformSys.autostart_set(want)
+            s.autostart = native_sys.platform.PlatformSys.autostart_get() != 0i32
+            if ok != 0i32 {
+                s.set_ok(if s.autostart { "已开启开机自启动" } else { "已关闭开机自启动" })
+            } else {
+                s.set_err("开机启动设置失败")
+            }
+            s.render(ren)
+            .None
+        }
+
+        HIT_OPEN_DATA_DIR => {
+            if !s.data_dir_display.is_empty() {
+                let _ = native_sys.platform.PlatformSys.shell_open(s.data_dir_display)
+            }
+            .None
+        }
+
+        HIT_OPEN_LOG_DIR => {
+            if !s.log_dir_display.is_empty() {
+                let _ = native_sys.platform.PlatformSys.shell_open(s.log_dir_display)
+            }
+            .None
+        }
+
+        HIT_CHECK_UPDATE => {
+            s.run_update_check(ren)
+            .None
+        }
+
+        HIT_OPEN_UPDATE_URL => {
+            if !s.update_url.is_empty() {
+                let open_err: str = try {
+                    ai.update.open_release_page(s.update_url)?
+                    ""
+                } catch {
+                    core.error.ZshotError { msg } => msg
+                }
+                if !open_err.is_empty() {
+                    s.set_err(open_err)
+                    s.render(ren)
+                }
+            }
+            .None
+        }
+
+        _ => .None
+    }
+}
+
+// --- Native D2D1 / DirectWrite Rendering ---
+
+priv fn SettingsState.add_hit(
+    mut s: app.settings.SettingsState,
+    kind: u32,
+    id: i32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cursor: u32,
+    z: i32,
+) {
+    if kind != HIT_NAV {
+        let lh = s.win_h / s.dpi
+        let top = if y < HEADER_H { HEADER_H } else { y }
+        let bot_raw = y + h
+        let bot = if bot_raw > lh { lh } else { bot_raw }
+        if bot <= top {
+            return
+        }
+        s.hits.push(HitRect { kind, id, x, y: top, w, h: bot - top, cursor, z })
+        return
+    }
+    s.hits.push(HitRect { kind, id, x, y, w, h, cursor, z })
+}
+
+priv fn SettingsState.is_nav_hovered(s: app.settings.SettingsState, x: f32, y: f32, w: f32, h: f32) -> bool {
+    s.hover_x >= x && s.hover_x <= x + w && s.hover_y >= y && s.hover_y <= y + h
+}
+
+priv fn SettingsState.is_hovered(s: app.settings.SettingsState, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let lh = s.win_h / s.dpi
+    s.hover_y >= HEADER_H && s.hover_y <= lh && s.hover_x >= x && s.hover_x <= x + w && s.hover_y >= y && s.hover_y <= y + h
+}
+
+priv fn SettingsState.draw_button(
+    mut s: app.settings.SettingsState,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: str,
+    primary: bool,
+    hit_kind: u32,
+    hit_id: i32,
+    z: i32,
+) {
+    let d = s.dpi
+    let hov = s.is_hovered(x, y, w, h)
+    let bg = if primary {
+        if hov { editor.theme.ACCENT_HOVER_ARGB } else { editor.theme.ACCENT_ARGB }
+    } else {
+        if hov { BG_BTN_HOVER } else { BG_BTN }
+    }
+    let fg = if primary { 0xFFFFFFFFu32 } else { editor.theme.PRIMARY_FG_ARGB }
+    s.dl.fill_rect(x * d, y * d, w * d, h * d, 5.0f32 * d, bg)
+    if !primary {
+        s.dl.stroke_rect(x * d, y * d, w * d, h * d, 5.0f32 * d, 1.0f32 * d, BORDER_INPUT)
+    }
+    s.dl.text(
+        x * d,
+        y * d,
+        w * d,
+        h * d,
+        label,
+        13.0f32 * d,
+        fg,
+        native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER,
+    )
+    s.add_hit(hit_kind, hit_id, x, y, w, h, native_render.CURSOR_HAND, z)
+}
+
+priv fn SettingsState.draw_toggle(
+    mut s: app.settings.SettingsState,
+    x: f32,
+    y: f32,
+    on: bool,
+    hit_kind: u32,
+) {
+    let d = s.dpi
+    let tw = 42.0f32
+    let th = 22.0f32
+    let bg = if on { editor.theme.ACCENT_ARGB } else { BG_TOGGLE_OFF }
+    s.dl.fill_rect(x * d, y * d, tw * d, th * d, 11.0f32 * d, bg)
+    let knob_x = if on { x + tw - 19.0f32 } else { x + 3.0f32 }
+    s.dl.fill_ellipse(knob_x * d, (y + 3.0f32) * d, 16.0f32 * d, 16.0f32 * d, 0xFFFFFFFFu32)
+    s.add_hit(hit_kind, 0i32, x, y, tw, th, native_render.CURSOR_HAND, 1i32)
+}
+
+priv fn SettingsState.draw_field(
+    mut s: app.settings.SettingsState,
+    ren: u64,
+    field_id: i32,
+    f: FieldEdit,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) needs { native_render.RenderSys } {
+    let d = s.dpi
+    let focused = s.focused_field == field_id
+    s.dl.fill_rect(x * d, y * d, w * d, h * d, 5.0f32 * d, BG_INPUT)
+    let border = if focused { editor.theme.ACCENT_ARGB } else { BORDER_INPUT }
+    let bw = if focused { 1.5f32 } else { 1.0f32 }
+    s.dl.stroke_rect(x * d, y * d, w * d, h * d, 5.0f32 * d, bw * d, border)
+
+    let disp = f.display_text()
+    let pad = 10.0f32
+    let inner_w = w - pad * 2.0f32
+    s.dl.clip_push((x + 2.0f32) * d, (y + 2.0f32) * d, (w - 4.0f32) * d, (h - 4.0f32) * d, 3.0f32 * d)
+
+    if disp.is_empty() {
+        s.dl.text(
+            (x + pad) * d,
+            y * d,
+            inner_w * d,
+            h * d,
+            f.placeholder,
+            13.0f32 * d,
+            editor.theme.DISABLED_FG_ARGB,
+            native_render.TEXT_VALIGN_CENTER | native_render.TEXT_ELLIPSIS,
+        )
+    } else {
+        // Highlight selection background if focused and range selected.
+        if focused && f.has_selection() {
+            let (lo, hi) = f.sel_bounds()
+            let pref_lo = if f.masked {
+                let m: str = ""
+                for _ in f.text[0u64..lo].chars() { m.push("•") }
+                m
+            } else {
+                f.text[0u64..lo].clone()
+            }
+            let pref_hi = if f.masked {
+                let m: str = ""
+                for _ in f.text[0u64..hi].chars() { m.push("•") }
+                m
+            } else {
+                f.text[0u64..hi].clone()
+            }
+            let m0 = native_render.RenderSys.measure_text(ren, pref_lo, 13.0f32 * d, 0.0f32, 0u32)
+            let m1 = native_render.RenderSys.measure_text(ren, pref_hi, 13.0f32 * d, 0.0f32, 0u32)
+            let sx = (x + pad) * d + m0.width
+            let sw = m1.width - m0.width
+            if sw > 1.0f32 {
+                s.dl.fill_rect(sx, (y + 5.0f32) * d, sw, (h - 10.0f32) * d, 2.0f32 * d, SELECTION_BG)
+            }
+        }
+
+        s.dl.text(
+            (x + pad) * d,
+            y * d,
+            inner_w * d,
+            h * d,
+            disp,
+            13.0f32 * d,
+            editor.theme.PRIMARY_FG_ARGB,
+            native_render.TEXT_VALIGN_CENTER | native_render.TEXT_ELLIPSIS,
+        )
+    }
+
+    if focused {
+        let pref = f.display_prefix_to_cursor()
+        let cx_off = if pref.is_empty() {
+            0.0f32
+        } else {
+            let m = native_render.RenderSys.measure_text(ren, pref, 13.0f32 * d, 0.0f32, 0u32)
+            m.width
+        }
+        let caret_x = (x + pad) * d + cx_off
+        let max_cx = (x + w - 6.0f32) * d
+        if caret_x > max_cx { caret_x = max_cx }
+        s.dl.line(caret_x, (y + 6.0f32) * d, caret_x, (y + h - 6.0f32) * d, 1.5f32 * d, editor.theme.PRIMARY_FG_ARGB)
+    }
+
+    s.dl.clip_pop()
+    s.add_hit(HIT_FIELD, field_id, x, y, w, h, native_render.CURSOR_IBEAM, 1i32)
+}
+
+priv fn SettingsState.draw_group_header(mut s: app.settings.SettingsState, x: f32, y: f32, w: f32, title: str) -> f32 {
+    let d = s.dpi
+    s.dl.text(x * d, y * d, w * d, 24.0f32 * d, title, 14.0f32 * d, editor.theme.PRIMARY_FG_ARGB, native_render.TEXT_BOLD | native_render.TEXT_VALIGN_CENTER)
+    y + 30.0f32
+}
+
+priv fn SettingsState.draw_card_shell(
+    mut s: app.settings.SettingsState,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    title: str,
+    desc: str,
+) {
+    let d = s.dpi
+    s.dl.fill_rect(x * d, y * d, w * d, h * d, 6.0f32 * d, BG_CARD)
+    s.dl.stroke_rect(x * d, y * d, w * d, h * d, 6.0f32 * d, 1.0f32 * d, BORDER_CARD)
+    if desc.is_empty() {
+        s.dl.text((x + 16.0f32) * d, (y + 12.0f32) * d, (w - 32.0f32) * d, 22.0f32 * d, title, 14.0f32 * d, editor.theme.PRIMARY_FG_ARGB, native_render.TEXT_VALIGN_CENTER)
+    } else {
+        s.dl.text((x + 16.0f32) * d, (y + 12.0f32) * d, (w - 32.0f32) * d, 20.0f32 * d, title, 14.0f32 * d, editor.theme.PRIMARY_FG_ARGB, native_render.TEXT_VALIGN_CENTER)
+        s.dl.text((x + 16.0f32) * d, (y + 34.0f32) * d, (w - 32.0f32) * d, 18.0f32 * d, desc, 12.0f32 * d, editor.theme.SECONDARY_FG_ARGB, native_render.TEXT_VALIGN_CENTER | native_render.TEXT_ELLIPSIS)
+    }
+}
+
+priv fn SettingsState.language_label(s: app.settings.SettingsState) -> str {
+    let code = s.cfg.translation.target_language.trim()
+    for i in 0u64..3u64 {
+        if LANG_CODES[i] == code {
+            return LANG_NAMES[i]
+        }
+    }
+    if code.is_empty() { "未设置" } else { code }
+}
+
+priv fn page_title(p: app.settings.Page) -> str {
+    match p {
+        .Screenshot => "截图"
+        .OcrTranslate => "文字识别与翻译"
+        .Hotkeys => "快捷键"
+        .General => "通用"
+    }
+}
+
+pub fn SettingsState.render(mut s: app.settings.SettingsState, ren: u64) needs {
+    native_render.RenderSys,
+} {
+    let d = s.dpi
+    let lw = s.win_w / d
+    let lh = s.win_h / d
+
+    s.dl.clear()
+    s.hits.clear()
+
+    // Background & left navigation rail.
+    s.dl.fill_rect(0.0f32, 0.0f32, lw * d, lh * d, 0.0f32, BG_PAGE)
+    s.dl.fill_rect(0.0f32, 0.0f32, NAV_W * d, lh * d, 0.0f32, BG_NAV)
+    s.dl.line(NAV_W * d, 0.0f32, NAV_W * d, lh * d, 1.0f32 * d, BORDER_CARD)
+    s.dl.text(20.0f32 * d, 12.0f32 * d, 130.0f32 * d, 32.0f32 * d, "Zshot", 16.0f32 * d, editor.theme.PRIMARY_FG_ARGB, native_render.TEXT_BOLD | native_render.TEXT_VALIGN_CENTER)
+
+    let nav_titles: [str; 4] = ["截图", "文字识别与翻译", "快捷键", "通用"]
+    let nav_icons: [u32; 4] = [
+        native_render.ICON_SCREENSHOT,
+        native_render.ICON_SETTINGS_OCR,
+        native_render.ICON_HOTKEY,
+        native_render.ICON_GENERAL,
+    ]
+    let cur_nav_idx: i32 = match s.page {
+        .Screenshot => 0i32
+        .OcrTranslate => 1i32
+        .Hotkeys => 2i32
+        .General => 3i32
+    }
+
+    for i in 0u64..4u64 {
+        let ny = 56.0f32 + i.to_f32() * 40.0f32
+        let nx = 8.0f32
+        let nw = NAV_W - 16.0f32
+        let nh = 34.0f32
+        let active = cur_nav_idx == i.to_i32()
+        let hov = s.is_nav_hovered(nx, ny, nw, nh)
+        if active {
+            s.dl.fill_rect(nx * d, ny * d, nw * d, nh * d, 6.0f32 * d, BG_NAV_ACTIVE)
+            s.dl.fill_rect(nx * d, (ny + 7.0f32) * d, 3.0f32 * d, 20.0f32 * d, 1.5f32 * d, editor.theme.ACCENT_ARGB)
+        } else if hov {
+            s.dl.fill_rect(nx * d, ny * d, nw * d, nh * d, 6.0f32 * d, BG_NAV_HOVER)
+        }
+        let fg = if active { editor.theme.PRIMARY_FG_ARGB } else { editor.theme.SECONDARY_FG_ARGB }
+        s.dl.icon((nx + 12.0f32) * d, (ny + 8.0f32) * d, 18.0f32 * d, 18.0f32 * d, nav_icons[i], fg)
+        s.dl.text((nx + 38.0f32) * d, ny * d, (nw - 44.0f32) * d, nh * d, nav_titles[i], 13.0f32 * d, fg, native_render.TEXT_VALIGN_CENTER)
+        s.add_hit(HIT_NAV, i.to_i32(), nx, ny, nw, nh, native_render.CURSOR_HAND, 10i32)
+    }
+
+    // Content column metrics.
+    let cx = NAV_W + PAGE_PAD
+    let avail_w = lw - NAV_W - PAGE_PAD * 2.0f32
+    let cw = if avail_w > CONTENT_MAX_W { CONTENT_MAX_W } else if avail_w < 300.0f32 { 300.0f32 } else { avail_w }
+
+    // Fixed page header + status pill.
+    s.dl.text(cx * d, 16.0f32 * d, 260.0f32 * d, 32.0f32 * d, page_title(s.page), 20.0f32 * d, editor.theme.PRIMARY_FG_ARGB, native_render.TEXT_BOLD | native_render.TEXT_VALIGN_CENTER)
+    if !s.status.is_empty() {
+        let fg = if s.status_error { editor.theme.DANGER_ARGB } else { editor.theme.ACCENT_ARGB }
+        let bg = if s.status_error { PILL_DANGER_BG } else { PILL_ACCENT_BG }
+        let ic = if s.status_error { native_render.ICON_CLOSE } else { native_render.ICON_CHECK }
+        let pill_w = if cw > 380.0f32 { cw - 240.0f32 } else { 180.0f32 }
+        if pill_w > 340.0f32 { pill_w = 340.0f32 }
+        let px = cx + cw - pill_w
+        let py = 20.0f32
+        s.dl.fill_rect(px * d, py * d, pill_w * d, 24.0f32 * d, 12.0f32 * d, bg)
+        s.dl.icon((px + 8.0f32) * d, (py + 5.0f32) * d, 14.0f32 * d, 14.0f32 * d, ic, fg)
+        s.dl.text((px + 26.0f32) * d, py * d, (pill_w - 34.0f32) * d, 24.0f32 * d, s.status, 12.0f32 * d, fg, native_render.TEXT_VALIGN_CENTER | native_render.TEXT_ELLIPSIS)
+    }
+
+    // Scrollable body area clipped below header.
+    let body_top = HEADER_H
+    let body_h = lh - body_top - 12.0f32
+    if body_h < 100.0f32 { body_h = 100.0f32 }
+    s.dl.clip_push(NAV_W * d, body_top * d, (lw - NAV_W) * d, (lh - body_top) * d, 0.0f32)
+
+    let y = body_top + 4.0f32 - s.scroll_y
+    let start_y = y
+
+    // Overlay dropdown state captured during layout so it paints on top of later cards.
+    let lang_drop_x = 0.0f32
+    let lang_drop_y = 0.0f32
+    let lang_drop_w = 210.0f32
+
+    match s.page {
+        .Screenshot => {
+            y = s.draw_group_header(cx, y, cw, "保存")
+            let loc_h = 98.0f32
+            s.draw_card_shell(cx, y, cw, loc_h, "保存位置", "工具栏的保存按钮把 PNG 写到这里。")
+            let path_y = y + 58.0f32
+            let open_w = 34.0f32
+            let pick_w = 64.0f32
+            let path_w = cw - 32.0f32 - pick_w - open_w - 16.0f32
+            s.dl.fill_rect((cx + 16.0f32) * d, path_y * d, path_w * d, 30.0f32 * d, 4.0f32 * d, BG_PAGE)
+            s.dl.text((cx + 24.0f32) * d, path_y * d, (path_w - 16.0f32) * d, 30.0f32 * d, s.save_dir_display, 12.0f32 * d, editor.theme.SECONDARY_FG_ARGB, native_render.TEXT_VALIGN_CENTER | native_render.TEXT_ELLIPSIS | native_render.TEXT_MONO)
+            s.draw_button(cx + 16.0f32 + path_w + 8.0f32, path_y, pick_w, 30.0f32, "更改", false, HIT_PICK_SAVE_DIR, 0i32, 1i32)
+            let ox = cx + cw - 16.0f32 - open_w
+            let ohov = s.is_hovered(ox, path_y, open_w, 30.0f32)
+            s.dl.fill_rect(ox * d, path_y * d, open_w * d, 30.0f32 * d, 5.0f32 * d, if ohov { BG_BTN_HOVER } else { BG_BTN })
+            s.dl.stroke_rect(ox * d, path_y * d, open_w * d, 30.0f32 * d, 5.0f32 * d, 1.0f32 * d, BORDER_INPUT)
+            s.dl.icon((ox + 8.0f32) * d, (path_y + 6.0f32) * d, 18.0f32 * d, 18.0f32 * d, native_render.ICON_FOLDER, editor.theme.PRIMARY_FG_ARGB)
+            s.add_hit(HIT_OPEN_SAVE_DIR, 0i32, ox, path_y, open_w, 30.0f32, native_render.CURSOR_HAND, 1i32)
+            y += loc_h + 14.0f32
+
+            y = s.draw_group_header(cx, y, cw, "工具栏")
+            // 17 PHASE1_ITEMS in 4 columns -> 5 rows.
+            let tb_rows = 5.0f32
+            let tb_h = 62.0f32 + tb_rows * 32.0f32 + 10.0f32
+            s.draw_card_shell(cx, y, cw, tb_h, "工具栏按钮", "取消勾选的按钮不会出现在截图工具栏上。完成和取消始终显示。")
+            let col_w = (cw - 32.0f32) / 4.0f32
+            for idx in 0u64..17u64 {
+                let id_str = editor.toolbar.PHASE1_ITEMS[idx]
+                let row = (idx / 4u64).to_f32()
+                let col = (idx % 4u64).to_f32()
+                let ix = cx + 16.0f32 + col * col_w
+                let iy = y + 60.0f32 + row * 32.0f32
+                let locked = id_str == editor.toolbar.COMPLETE || id_str == editor.toolbar.CANCEL
+                let checked = locked || editor.toolbar.is_visible(id_str, s.cfg.screenshot.hidden_toolbar_items)
+
+                let box_bg = if locked {
+                    BG_CHECK_LOCKED
+                } else if checked {
+                    editor.theme.ACCENT_ARGB
+                } else {
+                    BG_INPUT
+                }
+                s.dl.fill_rect(ix * d, (iy + 4.0f32) * d, 18.0f32 * d, 18.0f32 * d, 4.0f32 * d, box_bg)
+                if !checked {
+                    s.dl.stroke_rect(ix * d, (iy + 4.0f32) * d, 18.0f32 * d, 18.0f32 * d, 4.0f32 * d, 1.0f32 * d, BORDER_INPUT)
+                } else {
+                    s.dl.icon((ix + 2.0f32) * d, (iy + 6.0f32) * d, 14.0f32 * d, 14.0f32 * d, native_render.ICON_CHECK, 0xFFFFFFFFu32)
+                }
+                let lbl = editor.toolbar.label(id_str)
+                let lbl_fg = if locked { editor.theme.DISABLED_FG_ARGB } else { editor.theme.PRIMARY_FG_ARGB }
+                s.dl.text((ix + 26.0f32) * d, iy * d, (col_w - 30.0f32) * d, 26.0f32 * d, lbl, 13.0f32 * d, lbl_fg, native_render.TEXT_VALIGN_CENTER)
+                if !locked {
+                    s.add_hit(HIT_TOGGLE_TOOLBAR, idx.to_i32(), ix, iy, col_w - 8.0f32, 26.0f32, native_render.CURSOR_HAND, 1i32)
+                }
+            }
+            y += tb_h + 14.0f32
+
+            y = s.draw_group_header(cx, y, cw, "注释工具")
+            // Default color card: 8 swatches + custom hex input.
+            let col_h = 104.0f32
+            s.draw_card_shell(cx, y, cw, col_h, "默认颜色", "新画笔、形状和文字标注的颜色，支持 8 色板或自定义 #RRGGBB。")
+            let cur_argb = s.cfg.screenshot.annotation.stroke_argb()
+            let sy = y + 60.0f32
+            for i in 0u64..editor.theme.SWATCH_COUNT {
+                let sx = cx + 16.0f32 + i.to_f32() * 32.0f32
+                let sw_argb = editor.theme.SWATCHES[i]
+                let sel = cur_argb == sw_argb
+                s.dl.fill_ellipse(sx * d, sy * d, 24.0f32 * d, 24.0f32 * d, sw_argb)
+                let ring = if sel { editor.theme.ACCENT_ARGB } else { BORDER_INPUT }
+                let rw = if sel { 2.5f32 } else { 1.0f32 }
+                s.dl.stroke_ellipse(sx * d, sy * d, 24.0f32 * d, 24.0f32 * d, rw * d, ring)
+                s.add_hit(HIT_SWATCH, i.to_i32(), sx - 2.0f32, sy - 2.0f32, 28.0f32, 28.0f32, native_render.CURSOR_HAND, 1i32)
+            }
+            let hex_x = cx + cw - 136.0f32
+            s.draw_field(ren, FIELD_HEX_COLOR, s.f_hex, hex_x, sy - 3.0f32, 120.0f32, 30.0f32)
+            y += col_h + CARD_GAP
+
+            // Stroke width stepper + quick presets.
+            let sw_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, sw_h, "线条粗细", "画笔、形状和箭头的描边宽度 (1..20 px)。")
+            let cur_sw = s.cfg.screenshot.annotation.clamped_stroke_width().to_u32()
+            let ctrl_y = y + 19.0f32
+            let rx = cx + cw - 16.0f32
+            s.draw_button(rx - 30.0f32, ctrl_y, 30.0f32, 30.0f32, "+", false, HIT_STROKE_INC, 0i32, 1i32)
+            s.dl.text((rx - 86.0f32) * d, ctrl_y * d, 52.0f32 * d, 30.0f32 * d, "${cur_sw} px", 13.0f32 * d, editor.theme.PRIMARY_FG_ARGB, native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER)
+            s.draw_button(rx - 120.0f32, ctrl_y, 30.0f32, 30.0f32, "-", false, HIT_STROKE_DEC, 0i32, 1i32)
+            for pi in 0u64..4u64 {
+                let pv = STROKE_PRESETS[pi]
+                let bx = rx - 134.0f32 - (4u64 - pi).to_f32() * 38.0f32
+                s.draw_button(bx, ctrl_y, 34.0f32, 30.0f32, "$pv", cur_sw == pv, HIT_STROKE_PRESET, pv.to_i32(), 1i32)
+            }
+            y += sw_h + CARD_GAP
+
+            // Mosaic block stepper + quick presets.
+            let mb_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, mb_h, "马赛克大小", "马赛克涂抹的格子边长 (4..64 px)。")
+            let cur_mb = s.cfg.screenshot.annotation.clamped_mosaic_block()
+            let my = y + 19.0f32
+            s.draw_button(rx - 30.0f32, my, 30.0f32, 30.0f32, "+", false, HIT_MOSAIC_INC, 0i32, 1i32)
+            s.dl.text((rx - 86.0f32) * d, my * d, 52.0f32 * d, 30.0f32 * d, "${cur_mb} px", 13.0f32 * d, editor.theme.PRIMARY_FG_ARGB, native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER)
+            s.draw_button(rx - 120.0f32, my, 30.0f32, 30.0f32, "-", false, HIT_MOSAIC_DEC, 0i32, 1i32)
+            for pi in 0u64..4u64 {
+                let pv = MOSAIC_PRESETS[pi]
+                let bx = rx - 134.0f32 - (4u64 - pi).to_f32() * 38.0f32
+                s.draw_button(bx, my, 34.0f32, 30.0f32, "$pv", cur_mb == pv, HIT_MOSAIC_PRESET, pv.to_i32(), 1i32)
+            }
+            y += mb_h + 16.0f32
+        }
+
+        .OcrTranslate => {
+            y = s.draw_group_header(cx, y, cw, "本地文字识别")
+            // Engine status card.
+            let eng_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, eng_h, "识别引擎", "本地 PP-OCRv6 离线识别，截图永不离开本机。")
+            let has_eng = !s.engine_label.is_empty()
+            let dot_col = if has_eng { editor.theme.SUCCESS_ARGB } else { editor.theme.DANGER_ARGB }
+            let eng_txt = if has_eng { s.engine_label } else { "模型缺失，识别不可用" }
+            s.dl.fill_ellipse((cx + cw - 178.0f32) * d, (y + 30.0f32) * d, 8.0f32 * d, 8.0f32 * d, dot_col)
+            s.dl.text((cx + cw - 164.0f32) * d, (y + 22.0f32) * d, 148.0f32 * d, 24.0f32 * d, eng_txt, 13.0f32 * d, editor.theme.SECONDARY_FG_ARGB, native_render.TEXT_ALIGN_RIGHT | native_render.TEXT_VALIGN_CENTER)
+            y += eng_h + CARD_GAP
+
+            // Fast mode toggle card.
+            let fast_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, fast_h, "快速模式 (PP-OCRv6 Tiny)", "改用更小的模型，识别快约 3 倍。不支持日文，部分繁体字认不出。")
+            s.draw_toggle(cx + cw - 58.0f32, y + 23.0f32, s.cfg.ocr.fast, HIT_TOGGLE_FAST)
+            y += fast_h + CARD_GAP
+
+            // Models directory picker card.
+            let mdir_h = 96.0f32
+            s.draw_card_shell(cx, y, cw, mdir_h, "OCR 模型目录", "留空则自动查找安装目录或 ZSHOT_MODELS。")
+            let mdir_txt = s.cfg.ocr.models_dir ?? "自动检测 (models\\v6)"
+            let mdir_y = y + 56.0f32
+            let mdir_w = cw - 32.0f32 - 144.0f32
+            s.dl.fill_rect((cx + 16.0f32) * d, mdir_y * d, mdir_w * d, 30.0f32 * d, 4.0f32 * d, BG_PAGE)
+            s.dl.text((cx + 24.0f32) * d, mdir_y * d, (mdir_w - 16.0f32) * d, 30.0f32 * d, mdir_txt, 12.0f32 * d, editor.theme.SECONDARY_FG_ARGB, native_render.TEXT_VALIGN_CENTER | native_render.TEXT_ELLIPSIS | native_render.TEXT_MONO)
+            s.draw_button(cx + 16.0f32 + mdir_w + 8.0f32, mdir_y, 76.0f32, 30.0f32, "选择目录", false, HIT_PICK_MODELS_DIR, 0i32, 1i32)
+            s.draw_button(cx + cw - 68.0f32, mdir_y, 52.0f32, 30.0f32, "重置", false, HIT_RESET_MODELS_DIR, 0i32, 1i32)
+            y += mdir_h + 14.0f32
+
+            y = s.draw_group_header(cx, y, cw, "翻译 (OpenAI 兼容接口)")
+
+            let url_h = 98.0f32
+            s.draw_card_shell(cx, y, cw, url_h, "Base URL", "支持裸域名、/v1 或完整 /chat/completions 地址，留空则翻译不可用。")
+            s.draw_field(ren, FIELD_BASE_URL, s.f_base_url, cx + 16.0f32, y + 58.0f32, cw - 32.0f32, 30.0f32)
+            y += url_h + CARD_GAP
+
+            let key_h = 98.0f32
+            s.draw_card_shell(cx, y, cw, key_h, "API Key", "仅保存在 Windows 凭据管理器 (PasswordVault)，不写入 settings.json。")
+            s.draw_field(ren, FIELD_API_KEY, s.f_api_key, cx + 16.0f32, y + 58.0f32, cw - 32.0f32, 30.0f32)
+            y += key_h + CARD_GAP
+
+            let mod_h = 84.0f32
+            s.draw_card_shell(cx, y, cw, mod_h, "模型", "")
+            s.draw_field(ren, FIELD_MODEL, s.f_model, cx + 16.0f32, y + 44.0f32, cw - 32.0f32, 30.0f32)
+            y += mod_h + CARD_GAP
+
+            // Target language dropdown card.
+            let lang_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, lang_h, "目标语言", "翻译输出语言。")
+            let lx_btn = cx + cw - 16.0f32 - lang_drop_w
+            let ly_btn = y + 19.0f32
+            let lhov = s.is_hovered(lx_btn, ly_btn, lang_drop_w, 30.0f32)
+            s.dl.fill_rect(lx_btn * d, ly_btn * d, lang_drop_w * d, 30.0f32 * d, 5.0f32 * d, if lhov { BG_BTN_HOVER } else { BG_INPUT })
+            s.dl.stroke_rect(lx_btn * d, ly_btn * d, lang_drop_w * d, 30.0f32 * d, 5.0f32 * d, 1.0f32 * d, if s.open_select == SELECT_LANGUAGE { editor.theme.ACCENT_ARGB } else { BORDER_INPUT })
+            s.dl.text((lx_btn + 10.0f32) * d, ly_btn * d, (lang_drop_w - 34.0f32) * d, 30.0f32 * d, s.language_label(), 13.0f32 * d, editor.theme.PRIMARY_FG_ARGB, native_render.TEXT_VALIGN_CENTER | native_render.TEXT_ELLIPSIS)
+            s.dl.icon((lx_btn + lang_drop_w - 22.0f32) * d, (ly_btn + 8.0f32) * d, 14.0f32 * d, 14.0f32 * d, native_render.ICON_CHEVRON, editor.theme.SECONDARY_FG_ARGB)
+            s.add_hit(HIT_SELECT_LANG_TOGGLE, 0i32, lx_btn, ly_btn, lang_drop_w, 30.0f32, native_render.CURSOR_HAND, 2i32)
+            lang_drop_x = lx_btn
+            lang_drop_y = ly_btn + 34.0f32
+            y += lang_h + CARD_GAP
+
+            // Timeout card.
+            let to_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, to_h, "超时", "秒，范围 5 到 300。")
+            s.draw_field(ren, FIELD_TIMEOUT, s.f_timeout, cx + cw - 136.0f32, y + 19.0f32, 120.0f32, 30.0f32)
+            y += to_h + CARD_GAP
+
+            // System Prompt expander card.
+            let p_h = if s.prompt_open { 108.0f32 } else { 68.0f32 }
+            s.draw_card_shell(cx, y, cw, p_h, "System Prompt", "留空则使用内置的翻译提示词。")
+            let p_sum = if s.cfg.translation.prompt.trim().is_empty() { "使用内置" } else { "自定义" }
+            let px_exp = cx + cw - 110.0f32
+            s.dl.text(px_exp * d, (y + 20.0f32) * d, 72.0f32 * d, 24.0f32 * d, p_sum, 13.0f32 * d, editor.theme.SECONDARY_FG_ARGB, native_render.TEXT_ALIGN_RIGHT | native_render.TEXT_VALIGN_CENTER)
+            s.dl.icon((cx + cw - 30.0f32) * d, (y + 25.0f32) * d, 14.0f32 * d, 14.0f32 * d, native_render.ICON_CHEVRON, editor.theme.SECONDARY_FG_ARGB)
+            s.add_hit(HIT_TOGGLE_PROMPT_EXP, 0i32, cx, y, cw, 64.0f32, native_render.CURSOR_HAND, 1i32)
+            if s.prompt_open {
+                s.draw_field(ren, FIELD_PROMPT, s.f_prompt, cx + 16.0f32, y + 66.0f32, cw - 32.0f32, 30.0f32)
+            }
+            y += p_h + CARD_GAP
+
+            // Test connection card.
+            let test_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, test_h, "测试连接", "用当前填写的配置翻译一句 Hello，验证地址、密钥与模型。")
+            let tlabel = if s.translate_testing { "测试中…" } else { "测试连接" }
+            s.draw_button(cx + cw - 108.0f32, y + 19.0f32, 92.0f32, 30.0f32, tlabel, true, HIT_TEST_TRANSLATE, 0i32, 1i32)
+            y += test_h + 10.0f32
+
+            if !s.status.is_empty() {
+                let sfg = if s.status_error { editor.theme.DANGER_ARGB } else { editor.theme.ACCENT_ARGB }
+                s.dl.text((cx + 4.0f32) * d, y * d, (cw - 8.0f32) * d, 36.0f32 * d, s.status, 12.0f32 * d, sfg, native_render.TEXT_WRAP)
+                y += 40.0f32
+            }
+            y += 12.0f32
+        }
+
+        .Hotkeys => {
+            let hk_titles: [str; 3] = ["区域截图", "仅复制", "全屏截图"]
+            let hk_descs: [str; 3] = [
+                "冻结屏幕后框选区域，进入标注工具栏。",
+                "框选后直接复制到剪贴板，不写文件。",
+                "抓取当前显示器并保存 PNG。",
+            ]
+            let hk_icons: [u32; 3] = [
+                native_render.ICON_SCREENSHOT,
+                native_render.ICON_COPY,
+                native_render.ICON_MONITOR,
+            ]
+
+            for slot in 0i32..3i32 {
+                let su = slot.to_u64()
+                let ch = 68.0f32
+                s.dl.fill_rect(cx * d, y * d, cw * d, ch * d, 6.0f32 * d, BG_CARD)
+                s.dl.stroke_rect(cx * d, y * d, cw * d, ch * d, 6.0f32 * d, 1.0f32 * d, BORDER_CARD)
+                s.dl.icon((cx + 16.0f32) * d, (y + 24.0f32) * d, 20.0f32 * d, 20.0f32 * d, hk_icons[su], editor.theme.SECONDARY_FG_ARGB)
+                s.dl.text((cx + 48.0f32) * d, (y + 12.0f32) * d, (cw - 290.0f32) * d, 20.0f32 * d, hk_titles[su], 14.0f32 * d, editor.theme.PRIMARY_FG_ARGB, native_render.TEXT_VALIGN_CENTER)
+                s.dl.text((cx + 48.0f32) * d, (y + 34.0f32) * d, (cw - 290.0f32) * d, 18.0f32 * d, hk_descs[su], 12.0f32 * d, editor.theme.SECONDARY_FG_ARGB, native_render.TEXT_VALIGN_CENTER | native_render.TEXT_ELLIPSIS)
+
+                let rec = s.recording_slot == slot
+                let box_w = 176.0f32
+                let box_x = if rec { cx + cw - 16.0f32 - box_w - 64.0f32 } else { cx + cw - 16.0f32 - box_w }
+                let box_y = y + 19.0f32
+                let bhov = s.is_hovered(box_x, box_y, box_w, 30.0f32)
+                let bg = if rec { PILL_ACCENT_BG } else if bhov { BG_BTN_HOVER } else { BG_INPUT }
+                let bd = if rec { editor.theme.ACCENT_ARGB } else { BORDER_INPUT }
+                let fg = if rec { editor.theme.ACCENT_ARGB } else { editor.theme.PRIMARY_FG_ARGB }
+                s.dl.fill_rect(box_x * d, box_y * d, box_w * d, 30.0f32 * d, 5.0f32 * d, bg)
+                s.dl.stroke_rect(box_x * d, box_y * d, box_w * d, 30.0f32 * d, 5.0f32 * d, if rec { 1.5f32 * d } else { 1.0f32 * d }, bd)
+                s.dl.text(box_x * d, box_y * d, box_w * d, 30.0f32 * d, s.slot_display_text(slot), 13.0f32 * d, fg, native_render.TEXT_ALIGN_CENTER | native_render.TEXT_VALIGN_CENTER)
+                s.add_hit(HIT_HOTKEY_BOX, slot, box_x, box_y, box_w, 30.0f32, native_render.CURSOR_HAND, 1i32)
+
+                if rec {
+                    s.draw_button(cx + cw - 72.0f32, box_y, 56.0f32, 30.0f32, "取消", false, HIT_HOTKEY_CANCEL, 0i32, 1i32)
+                }
+                y += ch + CARD_GAP
+            }
+
+            y += 8.0f32
+            let rst_h = 64.0f32
+            s.draw_card_shell(cx, y, cw, rst_h, "恢复默认快捷键", "重置为 Ctrl+Alt+A / Ctrl+Alt+W / PrtSc。")
+            s.draw_button(cx + cw - 108.0f32, y + 17.0f32, 92.0f32, 30.0f32, "恢复默认", false, HIT_HOTKEY_RESET, 0i32, 1i32)
+            y += rst_h + 14.0f32
+
+            s.dl.icon(cx * d, (y + 2.0f32) * d, 14.0f32 * d, 14.0f32 * d, native_render.ICON_INFO, editor.theme.SECONDARY_FG_ARGB)
+            s.dl.text((cx + 20.0f32) * d, y * d, (cw - 20.0f32) * d, 36.0f32 * d, "点击右侧方框后按下组合键；按 Esc 或再次点击取消。托盘图标左键可直接触发区域截图。", 12.0f32 * d, editor.theme.SECONDARY_FG_ARGB, native_render.TEXT_WRAP)
+            y += 44.0f32
+        }
+
+        .General => {
+            y = s.draw_group_header(cx, y, cw, "启动")
+            let auto_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, auto_h, "开机时启动", "写入当前用户的 Run 注册表项，不需要管理员权限。")
+            s.draw_toggle(cx + cw - 58.0f32, y + 23.0f32, s.autostart, HIT_TOGGLE_AUTOSTART)
+            y += auto_h + 14.0f32
+
+            y = s.draw_group_header(cx, y, cw, "维护")
+            let d_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, d_h, "数据目录", s.data_dir_display)
+            let dox = cx + cw - 50.0f32
+            let dhov = s.is_hovered(dox, y + 19.0f32, 34.0f32, 30.0f32)
+            s.dl.fill_rect(dox * d, (y + 19.0f32) * d, 34.0f32 * d, 30.0f32 * d, 5.0f32 * d, if dhov { BG_BTN_HOVER } else { BG_BTN })
+            s.dl.stroke_rect(dox * d, (y + 19.0f32) * d, 34.0f32 * d, 30.0f32 * d, 5.0f32 * d, 1.0f32 * d, BORDER_INPUT)
+            s.dl.icon((dox + 8.0f32) * d, (y + 25.0f32) * d, 18.0f32 * d, 18.0f32 * d, native_render.ICON_FOLDER, editor.theme.PRIMARY_FG_ARGB)
+            s.add_hit(HIT_OPEN_DATA_DIR, 0i32, dox, y + 19.0f32, 34.0f32, 30.0f32, native_render.CURSOR_HAND, 1i32)
+            y += d_h + CARD_GAP
+
+            let l_h = 68.0f32
+            s.draw_card_shell(cx, y, cw, l_h, "日志目录", s.log_dir_display)
+            let lhov = s.is_hovered(dox, y + 19.0f32, 34.0f32, 30.0f32)
+            s.dl.fill_rect(dox * d, (y + 19.0f32) * d, 34.0f32 * d, 30.0f32 * d, 5.0f32 * d, if lhov { BG_BTN_HOVER } else { BG_BTN })
+            s.dl.stroke_rect(dox * d, (y + 19.0f32) * d, 34.0f32 * d, 30.0f32 * d, 5.0f32 * d, 1.0f32 * d, BORDER_INPUT)
+            s.dl.icon((dox + 8.0f32) * d, (y + 25.0f32) * d, 18.0f32 * d, 18.0f32 * d, native_render.ICON_FOLDER, editor.theme.PRIMARY_FG_ARGB)
+            s.add_hit(HIT_OPEN_LOG_DIR, 0i32, dox, y + 19.0f32, 34.0f32, 30.0f32, native_render.CURSOR_HAND, 1i32)
+            y += l_h + 14.0f32
+
+            y = s.draw_group_header(cx, y, cw, "关于")
+            let ab_h = 72.0f32
+            s.draw_card_shell(cx, y, cw, ab_h, "Zshot (Blood Native Edition)", "轻量截图、贴图、本地 PP-OCRv6 识别与 AI 翻译工具。")
+            let ver_txt = "v${ai.update.APP_VERSION}"
+            s.dl.text((cx + cw - 246.0f32) * d, (y + 21.0f32) * d, 100.0f32 * d, 30.0f32 * d, ver_txt, 13.0f32 * d, editor.theme.SECONDARY_FG_ARGB, native_render.TEXT_ALIGN_RIGHT | native_render.TEXT_VALIGN_CENTER)
+            if !s.update_version.is_empty() && !s.update_url.is_empty() {
+                s.draw_button(cx + cw - 138.0f32, y + 21.0f32, 122.0f32, 30.0f32, "下载 v${s.update_version}", true, HIT_OPEN_UPDATE_URL, 0i32, 1i32)
+            } else {
+                let ulabel = if s.update_checking { "检查中…" } else { "检查更新" }
+                s.draw_button(cx + cw - 118.0f32, y + 21.0f32, 102.0f32, 30.0f32, ulabel, false, HIT_CHECK_UPDATE, 0i32, 1i32)
+            }
+            y += ab_h + 16.0f32
+        }
+    }
+
+    // Paint open language dropdown overlay above cards with higher z-order.
+    if s.page is .OcrTranslate && s.open_select == SELECT_LANGUAGE {
+        let list_h = 3.0f32 * 32.0f32 + 8.0f32
+        s.dl.shadow_rect(lang_drop_x * d, lang_drop_y * d, lang_drop_w * d, list_h * d, 6.0f32 * d, 10.0f32 * d, 4.0f32 * d, 0x24000000u32)
+        s.dl.fill_rect(lang_drop_x * d, lang_drop_y * d, lang_drop_w * d, list_h * d, 6.0f32 * d, BG_INPUT)
+        s.dl.stroke_rect(lang_drop_x * d, lang_drop_y * d, lang_drop_w * d, list_h * d, 6.0f32 * d, 1.0f32 * d, BORDER_INPUT)
+        for li in 0u64..3u64 {
+            let ry = lang_drop_y + 4.0f32 + li.to_f32() * 32.0f32
+            let selected = s.cfg.translation.target_language == LANG_CODES[li]
+            let hov = s.is_hovered(lang_drop_x + 4.0f32, ry, lang_drop_w - 8.0f32, 30.0f32)
+            if selected {
+                s.dl.fill_rect((lang_drop_x + 4.0f32) * d, ry * d, (lang_drop_w - 8.0f32) * d, 30.0f32 * d, 4.0f32 * d, PILL_ACCENT_BG)
+            } else if hov {
+                s.dl.fill_rect((lang_drop_x + 4.0f32) * d, ry * d, (lang_drop_w - 8.0f32) * d, 30.0f32 * d, 4.0f32 * d, BG_BTN_HOVER)
+            }
+            let fg = if selected { editor.theme.ACCENT_ARGB } else { editor.theme.PRIMARY_FG_ARGB }
+            s.dl.text((lang_drop_x + 12.0f32) * d, ry * d, (lang_drop_w - 24.0f32) * d, 30.0f32 * d, LANG_NAMES[li], 13.0f32 * d, fg, native_render.TEXT_VALIGN_CENTER)
+            s.add_hit(HIT_SELECT_LANG_OPT, li.to_i32(), lang_drop_x + 4.0f32, ry, lang_drop_w - 8.0f32, 30.0f32, native_render.CURSOR_HAND, 20i32)
+        }
+    }
+
+    let content_h = y - start_y
+    let new_max = content_h - body_h
+    s.max_scroll = if new_max > 0.0f32 { new_max } else { 0.0f32 }
+    if s.scroll_y > s.max_scroll { s.scroll_y = s.max_scroll }
+
+    // Subtle vertical scrollbar thumb when content overflows.
+    if s.max_scroll > 1.0f32 {
+        let track_h = body_h - 8.0f32
+        let ratio = body_h / content_h
+        let thumb_h = track_h * ratio
+        if thumb_h < 28.0f32 { thumb_h = 28.0f32 }
+        let thumb_y = body_top + 4.0f32 + (s.scroll_y / s.max_scroll) * (track_h - thumb_h)
+        s.dl.fill_rect((lw - 8.0f32) * d, thumb_y * d, 4.0f32 * d, thumb_h * d, 2.0f32 * d, 0x44000000u32)
+    }
+
+    s.dl.clip_pop()
+
+    if s.hit_test(s.hover_x, s.hover_y) is .Some(h) {
+        s.last_hover_kind = h.kind
+        s.last_hover_id = h.id
+    } else {
+        s.last_hover_kind = 0u32
+        s.last_hover_id = -1i32
+    }
+
+    if s.win_handle != 0u64 && ren != 0u64 {
+        let _ = s.dl.present(ren, s.win_handle, false)
+    }
+}
+
+// --- Unit Tests ---
+
+test "settings state init" {
+    let s = app.settings.SettingsState.new(core.config.Settings.defaults())
+    assert s.page is .Screenshot && !s.translate_testing && !s.is_open() && s.hwnd() == 0u64
+}
+
+test "settings toolbar toggle preserves Done and Cancel" {
+    provide { std.sys.Host } {
+        let s = app.settings.SettingsState.new(core.config.Settings.defaults())
+        s.persist_to_disk = false
+
+        // Toggling customizable item hides and restores it.
+        s.toggle_toolbar_item(editor.toolbar.OCR)
+        assert !editor.toolbar.is_visible(editor.toolbar.OCR, s.cfg.screenshot.hidden_toolbar_items)
+        s.toggle_toolbar_item(editor.toolbar.OCR)
+        assert editor.toolbar.is_visible(editor.toolbar.OCR, s.cfg.screenshot.hidden_toolbar_items)
+
+        // Complete & Cancel are locked visible.
+        s.toggle_toolbar_item(editor.toolbar.COMPLETE)
+        s.toggle_toolbar_item(editor.toolbar.CANCEL)
+        assert editor.toolbar.is_visible(editor.toolbar.COMPLETE, s.cfg.screenshot.hidden_toolbar_items)
+        assert editor.toolbar.is_visible(editor.toolbar.CANCEL, s.cfg.screenshot.hidden_toolbar_items)
+    }
+}
+
+test "settings stroke width, mosaic clamping, and hotkey conflict detection" {
+    provide { std.sys.Host, native_render.RenderSys } {
+        let s = app.settings.SettingsState.new(core.config.Settings.defaults())
+        s.persist_to_disk = false
+
+        s.set_stroke_width(0.0f32)
+        assert std.f32.abs(s.cfg.screenshot.annotation.stroke_width - 1.0f32) < 0.01f32
+        s.set_stroke_width(50.0f32)
+        assert std.f32.abs(s.cfg.screenshot.annotation.stroke_width - 20.0f32) < 0.01f32
+
+        s.set_mosaic_block(1u32)
+        assert s.cfg.screenshot.annotation.mosaic_block == 4u32
+        s.set_mosaic_block(128u32)
+        assert s.cfg.screenshot.annotation.mosaic_block == 64u32
+
+        // Recording slot 0 with Ctrl+Alt+W (already used by copy_only) must fail with conflict.
+        s.recording_slot = 0i32
+        let clash_packed = core.hotkey.pack_hotkey(core.hotkey.Hotkey.new(core.hotkey.MOD_CTRL | core.hotkey.MOD_ALT, core.hotkey.VK_W))
+        let act1 = s.on_hotkey_recorded(clash_packed, 0u64)
+        assert act1 is .StopRecordHotkey
+        assert s.status_error
+        assert s.cfg.hotkeys.region_key == "Ctrl+Alt+A"
+
+        // Recording slot 0 with Ctrl+Shift+S succeeds and emits HotkeysChanged.
+        s.recording_slot = 0i32
+        let ok_packed = core.hotkey.pack_hotkey(core.hotkey.Hotkey.new(core.hotkey.MOD_CTRL | core.hotkey.MOD_SHIFT, 0x53u32))
+        let act2 = s.on_hotkey_recorded(ok_packed, 0u64)
+        assert act2 is .HotkeysChanged { .. }
+        assert s.cfg.hotkeys.region_key == "Ctrl+Shift+S"
+
+        // Esc (packed == 0) cancels cleanly.
+        s.recording_slot = 1i32
+        let act3 = s.on_hotkey_recorded(0u64, 0u64)
+        assert act3 is .StopRecordHotkey
+        assert s.recording_slot == -1i32
+    }
+}
+
+test "settings text field UTF-8 editing, masking, and render all 4 pages" {
+    provide { std.sys.Host, native_render.RenderSys, native_sys.platform.PlatformSys, native_ai.net.NetSys } {
+        let f = FieldEdit.make("abc", "hint", false)
+        f.insert_str("中文")
+        assert f.text == "abc中文"
+        assert f.backspace()
+        assert f.text == "abc中"
+        f.select_all()
+        f.insert_str("gpt-4o")
+        assert f.text == "gpt-4o"
+
+        let m = FieldEdit.make("sk-123", "sk-...", true)
+        assert m.display_text() == "••••••"
+
+        // Render all 4 pages via live D2D1 renderer and verify hit targets & clean close!
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+        let st = app.settings.SettingsState.new(core.config.Settings.defaults())
+        st.persist_to_disk = false
+
+        st.open(ren, core.config.Settings.defaults())
+        assert st.is_open()
+        assert st.hwnd() != 0u64
+        assert st.hits.len() > 10u64
+
+        // Switch through all 4 tabs and render each without error.
+        st.page = .OcrTranslate
+        st.open_select = SELECT_LANGUAGE
+        st.prompt_open = true
+        st.render(ren)
+        assert st.hits.len() > 8u64
+
+        st.page = .Hotkeys
+        st.recording_slot = 0i32
+        st.render(ren)
+        assert st.hits.len() >= 8u64
+
+        st.page = .General
+        st.render(ren)
+        assert st.hits.len() >= 7u64
+
+        // Simulated WM_CLOSE closes window cleanly and returns SettingsAction.Closed.
+        let close_ev = native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS,
+            kind: native_render.UI_EV_CLOSE,
+            win_handle: st.win_handle,
+        }
+        let act = st.handle_render_event(close_ev, ren)
+        assert act is .Closed
+        assert !st.is_open()
+        native_render.RenderSys.shutdown(ren)
+    }
+}
+
+priv fn find_hit_center(st: app.settings.SettingsState, kind: u32, id: i32) -> Option<(f32, f32)> {
+    for i in 0u64..st.hits.len() {
+        let h = st.hits[i]
+        if h.kind == kind && h.id == id {
+            return .Some((h.x + h.w * 0.5f32, h.y + h.h * 0.5f32))
+        }
+    }
+    .None
+}
+
+test "settings interactive mouse clicks, typing, language dropdown, and hotkey recording flow" {
+    provide { std.sys.Host, native_render.RenderSys, native_sys.platform.PlatformSys, native_ai.net.NetSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+        let st = app.settings.SettingsState.new(core.config.Settings.defaults())
+        st.persist_to_disk = false
+        st.open(ren, core.config.Settings.defaults())
+        let wh = st.win_handle
+        let d = st.dpi
+
+        // 1. Click swatch #4 (#3B82F6) on Screenshot page.
+        let .Some((sx, sy)) = find_hit_center(st, HIT_SWATCH, 4i32) else { assert false; return }
+        let a_sw = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: wh,
+            x: sx * d, y: sy * d, button: 0u32,
+        }, ren)
+        assert a_sw is .SettingsChanged { .. }
+        assert st.cfg.screenshot.annotation.stroke_color == "#3B82F6"
+
+        // 2. Click nav item 1 (OcrTranslate).
+        let .Some((nx, ny)) = find_hit_center(st, HIT_NAV, 1i32) else { assert false; return }
+        let _ = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: wh,
+            x: nx * d, y: ny * d, button: 0u32,
+        }, ren)
+        assert st.page is .OcrTranslate
+
+        // 3. Click OCR fast mode toggle -> cfg.ocr.fast flips to true.
+        let .Some((fx, fy)) = find_hit_center(st, HIT_TOGGLE_FAST, 0i32) else { assert false; return }
+        let a_fast = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: wh,
+            x: fx * d, y: fy * d, button: 0u32,
+        }, ren)
+        assert a_fast is .SettingsChanged { .. }
+        assert st.cfg.ocr.fast
+
+        // 4. Focus Base URL field and type "https://x" via UI_EV_CHAR.
+        let .Some((ux, uy)) = find_hit_center(st, HIT_FIELD, FIELD_BASE_URL) else { assert false; return }
+        let _ = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: wh,
+            x: ux * d, y: uy * d, button: 0u32,
+        }, ren)
+        let url_sample = "https://x"
+        for i in 0u64..url_sample.len() {
+            let _ = st.handle_render_event(native_render.UiEvent {
+                win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_CHAR, win_handle: wh,
+                data1: url_sample.byte(i).to_i64(),
+            }, ren)
+        }
+        assert st.cfg.translation.base_url == "https://x"
+
+        // 5. Scroll down, open target language dropdown, and pick English ("en").
+        let _ = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_WHEEL, win_handle: wh,
+            data1: -360i64,
+        }, ren)
+        let .Some((lx, ly)) = find_hit_center(st, HIT_SELECT_LANG_TOGGLE, 0i32) else { assert false; return }
+        let _ = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: wh,
+            x: lx * d, y: ly * d, button: 0u32,
+        }, ren)
+        let .Some((ox, oy)) = find_hit_center(st, HIT_SELECT_LANG_OPT, 1i32) else { assert false; return }
+        let a_lang = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: wh,
+            x: ox * d, y: oy * d, button: 0u32,
+        }, ren)
+        assert a_lang is .SettingsChanged { .. }
+        assert st.cfg.translation.target_language == "en"
+
+        // 6. Switch to Hotkeys tab, click slot 2 (fullscreen) -> StartRecordHotkey(2), press Esc -> StopRecordHotkey.
+        let .Some((hnav_x, hnav_y)) = find_hit_center(st, HIT_NAV, 2i32) else { assert false; return }
+        let _ = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: wh,
+            x: hnav_x * d, y: hnav_y * d, button: 0u32,
+        }, ren)
+        assert st.page is .Hotkeys
+        let .Some((hbx, hby)) = find_hit_center(st, HIT_HOTKEY_BOX, 2i32) else { assert false; return }
+        let a_rec = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_DOWN, win_handle: wh,
+            x: hbx * d, y: hby * d, button: 0u32,
+        }, ren)
+        assert a_rec is .StartRecordHotkey { slot: 2i32 }
+        let a_esc = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_KEY_DOWN, win_handle: wh,
+            data1: 0x1Bi64,
+        }, ren)
+        assert a_esc is .StopRecordHotkey
+
+        st.close(ren)
+        native_render.RenderSys.shutdown(ren)
+    }
+}
+
+test "settings HiDPI window scaling and scrolled body hit clipping behind header" {
+    // 1. Pure DPI scaling & screen-clamping verification across 100%, 150%, 200%, and tight screens.
+    let (w1, h1, mw1, mh1) = scaled_window_dims(1.0f32, 1920i32, 1080i32)
+    assert w1 == 920i32 && h1 == 660i32 && mw1 == 720i32 && mh1 == 480i32
+
+    let (w15, h15, mw15, mh15) = scaled_window_dims(1.5f32, 3840i32, 2160i32)
+    assert w15 == 1380i32 && h15 == 990i32 && mw15 == 1080i32 && mh15 == 720i32
+
+    let (w2, h2, mw2, mh2) = scaled_window_dims(2.0f32, 3840i32, 2160i32)
+    assert w2 == 1840i32 && h2 == 1320i32 && mw2 == 1440i32 && mh2 == 960i32
+
+    let (wt, ht, mwt, mht) = scaled_window_dims(2.0f32, 1280i32, 720i32)
+    assert wt == 1240i32 && ht == 640i32 && mwt == 1240i32 && mht == 640i32
+
+    // 2. Live render test: HiDPI logical width not clipped + scrolled OcrTranslate controls clipped out of header.
+    provide { std.sys.Host, native_render.RenderSys, native_sys.platform.PlatformSys, native_ai.net.NetSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+        let st = app.settings.SettingsState.new(core.config.Settings.defaults())
+        st.persist_to_disk = false
+        st.open(ren, core.config.Settings.defaults())
+        let wh = st.win_handle
+        let d = st.dpi
+        let lw = st.win_w / d
+        let lh = st.win_h / d
+        let vs = native_sys.platform.PlatformSys.virtual_screen()
+        if vs.w >= 1600i32 {
+            assert lw >= 720.0f32
+        }
+
+        // Switch to OcrTranslate and scroll down so top cards move behind the fixed header.
+        st.page = .OcrTranslate
+        st.render(ren)
+        let _ = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_WHEEL, win_handle: wh,
+            data1: -360i64,
+        }, ren)
+        assert st.scroll_y > 0.0f32
+
+        let cx = NAV_W + PAGE_PAD
+        assert st.hit_test(cx + 50.0f32, 20.0f32) is .None
+        assert st.hit_test(cx + 200.0f32, HEADER_H - 1.0f32) is .None
+
+        // Every non-nav hit rect must stay within the visible body viewport [HEADER_H, lh].
+        for i in 0u64..st.hits.len() {
+            let h = st.hits[i]
+            if h.kind != HIT_NAV {
+                assert h.y >= HEADER_H
+                assert h.h > 0.0f32
+                assert h.y + h.h <= lh + 0.01f32
+            }
+        }
+
+        // Body hover is blocked inside the header, while left-rail nav hover (y=56..90) remains active.
+        st.hover_x = cx + 50.0f32
+        st.hover_y = 20.0f32
+        assert !st.is_hovered(cx, 0.0f32, 400.0f32, 100.0f32)
+        st.hover_x = 20.0f32
+        st.hover_y = 58.0f32
+        assert st.is_nav_hovered(8.0f32, 56.0f32, NAV_W - 16.0f32, 34.0f32)
+        assert st.hit_test(20.0f32, 58.0f32) is .Some(_)
+
+        // Mouse move updates cached hover target cleanly.
+        let _ = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_MOVE, win_handle: wh,
+            x: 20.0f32 * d, y: 58.0f32 * d,
+        }, ren)
+        assert st.last_hover_kind == HIT_NAV && st.last_hover_id == 0i32
+
+        let _ = st.handle_render_event(native_render.UiEvent {
+            win_kind: native_render.WIN_SETTINGS, kind: native_render.UI_EV_MOUSE_MOVE, win_handle: wh,
+            x: (cx + 50.0f32) * d, y: 20.0f32 * d,
+        }, ren)
+        assert st.last_hover_kind == 0u32 && st.last_hover_id == -1i32
+
+        st.close(ren)
+        native_render.RenderSys.shutdown(ren)
+    }
+}

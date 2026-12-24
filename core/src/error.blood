@@ -1,0 +1,93 @@
+namespace core.error
+
+/// Structured error category across Zshot Blood packages.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    General
+    Io
+    Json
+    Config
+    Codec
+    Capture
+    Ocr
+    Network
+    Platform
+    InvalidInput
+}
+
+/// Domain error type shared across Zshot Blood packages.
+@derive(Eq, Show)
+pub struct ZshotError {
+    pub msg: str
+    pub kind: core.error.ErrorKind = .General
+}
+
+pub fn ZshotError.new(msg: str) -> core.error.ZshotError {
+    core.error.ZshotError { msg: msg.clone() }
+}
+
+pub fn ZshotError.with_kind(kind: core.error.ErrorKind, msg: str) -> core.error.ZshotError {
+    core.error.ZshotError { msg: msg.clone(), kind }
+}
+
+pub fn ZshotError.io(msg: str) -> core.error.ZshotError {
+    core.error.ZshotError { msg: msg.clone(), kind: .Io }
+}
+
+pub fn ZshotError.json(msg: str) -> core.error.ZshotError {
+    core.error.ZshotError { msg: msg.clone(), kind: .Json }
+}
+
+pub fn ZshotError.config(msg: str) -> core.error.ZshotError {
+    core.error.ZshotError { msg: msg.clone(), kind: .Config }
+}
+
+pub fn ZshotError.codec(msg: str) -> core.error.ZshotError {
+    core.error.ZshotError { msg: msg.clone(), kind: .Codec }
+}
+
+pub fn ZshotError.invalid(msg: str) -> core.error.ZshotError {
+    core.error.ZshotError { msg: msg.clone(), kind: .InvalidInput }
+}
+
+pub fn ZshotError.with_context(e: core.error.ZshotError, context: str) -> core.error.ZshotError {
+    if context.is_empty() {
+        return e.clone()
+    }
+    core.error.ZshotError {
+        msg: "$context: ${e.msg}",
+        kind: e.kind,
+    }
+}
+
+pub fn ZshotError.format(e: core.error.ZshotError) -> str {
+    let prefix = match e.kind {
+        .General => ""
+        .Io => "[io] "
+        .Json => "[json] "
+        .Config => "[config] "
+        .Codec => "[codec] "
+        .Capture => "[capture] "
+        .Ocr => "[ocr] "
+        .Network => "[net] "
+        .Platform => "[platform] "
+        .InvalidInput => "[invalid] "
+    }
+    "$prefix${e.msg}"
+}
+
+test "error construction and formatting" {
+    let e = core.error.ZshotError.new("boom")
+    assert e.msg == "boom"
+    assert e.kind is .General
+    assert e.format() == "boom"
+
+    let io_e = core.error.ZshotError.io("disk full")
+    assert io_e.kind is .Io
+    assert io_e.format() == "[io] disk full"
+
+    let wrapped = io_e.with_context("save png")
+    assert wrapped.kind is .Io
+    assert wrapped.msg == "save png: disk full"
+    assert wrapped.format() == "[io] save png: disk full"
+}

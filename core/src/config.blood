@@ -1,0 +1,444 @@
+namespace core.config
+
+pub const DEFAULT_STROKE_ARGB: u32 = 0xFFFA_3C3C
+pub const DEFAULT_STROKE_WIDTH: f32 = 4.0
+pub const DEFAULT_MOSAIC_BLOCK: u32 = 16
+
+pub struct OcrConfig {
+    pub models_dir: Option<str> = .None
+    pub fast: bool = false
+}
+
+pub struct TranslationConfig {
+    pub base_url: str = ""
+    pub model: str = "gpt-4o-mini"
+    pub target_language: str = "zh-CN"
+    pub prompt: str = ""
+    pub timeout_seconds: u32 = 30
+}
+
+pub struct AnnotationConfig {
+    pub stroke_width: f32 = 4.0
+    pub stroke_color: str = "#FA3C3C"
+    pub mosaic_block: u32 = 16
+}
+
+pub struct ScreenshotConfig {
+    pub hidden_toolbar_items: Vec<str> = []
+    pub save_dir: Option<str> = .None
+    pub annotation: core.config.AnnotationConfig = core.config.AnnotationConfig {}
+}
+
+pub struct HotkeysConfig {
+    pub region_key: str = "Ctrl+Alt+A"
+    pub copy_only: str = "Ctrl+Alt+W"
+    pub fullscreen: str = "PrtSc"
+}
+
+pub struct Settings {
+    pub ocr: core.config.OcrConfig = core.config.OcrConfig {}
+    pub translation: core.config.TranslationConfig = core.config.TranslationConfig {}
+    pub screenshot: core.config.ScreenshotConfig = core.config.ScreenshotConfig {}
+    pub hotkeys: core.config.HotkeysConfig = core.config.HotkeysConfig {}
+}
+
+pub fn Settings.defaults() -> core.config.Settings {
+    core.config.Settings {}
+}
+
+/// Parses `"#RRGGBB"` (opaque) or `"#AARRGGBB"` (with alpha), optional leading `#`.
+pub fn parse_hex_color(text: str) -> Option<u32> {
+    let trimmed = text.trim()
+    let hex: view str = if trimmed.starts_with("#") { trimmed[1u64..trimmed.len()] } else { trimmed[0u64..trimmed.len()] }
+    let n = hex.len()
+    if n != 6u64 && n != 8u64 {
+        return .None
+    }
+    let val = try {
+        std.num.parse_u64_radix(hex, 16u8)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let v32 = val.to_u32()
+    if n == 6u64 {
+        .Some(0xFF00_0000u32 | v32)
+    } else {
+        .Some(v32)
+    }
+}
+
+/// Formats ARGB color as uppercase `"#RRGGBB"` (when alpha == 0xFF) or `"#AARRGGBB"`.
+pub fn format_hex_color(argb: u32) -> str {
+    let buf = std.bytes.Bytes.with_capacity(9u64)
+    buf.push_byte(35u8) // '#'
+    if (argb & 0xFF00_0000u32) == 0xFF00_0000u32 {
+        buf.push_hex((argb & 0x00FF_FFFFu32).to_u64(), 6u64, .Upper)
+    } else {
+        buf.push_hex(argb.to_u64(), 8u64, .Upper)
+    }
+    buf.to_str() ?? "#FA3C3C"
+}
+
+pub fn AnnotationConfig.stroke_argb(a: core.config.AnnotationConfig) -> u32 {
+    core.config.parse_hex_color(a.stroke_color) ?? core.config.DEFAULT_STROKE_ARGB
+}
+
+pub fn AnnotationConfig.clamped_stroke_width(a: core.config.AnnotationConfig) -> f32 {
+    if a.stroke_width < 1.0 { 1.0 } else if a.stroke_width > 20.0 { 20.0 } else { a.stroke_width }
+}
+
+pub fn AnnotationConfig.clamped_mosaic_block(a: core.config.AnnotationConfig) -> u32 {
+    if a.mosaic_block < 4u32 { 4u32 } else if a.mosaic_block > 64u32 { 64u32 } else { a.mosaic_block }
+}
+
+pub fn TranslationConfig.clamped_timeout(t: core.config.TranslationConfig) -> u32 {
+    if t.timeout_seconds < 5u32 { 5u32 } else if t.timeout_seconds > 300u32 { 300u32 } else { t.timeout_seconds }
+}
+
+/// Parses `settings.json` (camelCase keys, JSON `"region"` <-> Blood `region_key`).
+/// Missing fields keep defaults; empty or malformed JSON falls back to `Settings.defaults()`.
+pub fn parse_settings(text: str) -> core.config.Settings {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return core.config.Settings.defaults()
+    }
+    let out = core.config.Settings.defaults()
+    let ok = try {
+        let root = std.json.Cursor.new(trimmed)
+        if !(root.kind()? is .Object) {
+            return core.config.Settings.defaults()
+        }
+        // Validate the entire document is structurally sound before accepting fields.
+        let check = root
+        check.skip_value()?
+        if !check.at_end() {
+            return core.config.Settings.defaults()
+        }
+
+        if root.get_field("ocr")? is .Some(ocr) {
+            if ocr.kind()? is .Object {
+                if core.json.cursor_opt_str(ocr, "modelsDir") is .Some(d) {
+                    if !d.is_empty() { out.ocr.models_dir = .Some(d) }
+                }
+                if core.json.cursor_opt_bool(ocr, "fast") is .Some(f) {
+                    out.ocr.fast = f
+                }
+            }
+        }
+
+        if root.get_field("translation")? is .Some(tr) {
+            if tr.kind()? is .Object {
+                if core.json.cursor_opt_str(tr, "baseUrl") is .Some(v) { out.translation.base_url = v }
+                if core.json.cursor_opt_str(tr, "model") is .Some(v) { out.translation.model = v }
+                if core.json.cursor_opt_str(tr, "targetLanguage") is .Some(v) { out.translation.target_language = v }
+                if core.json.cursor_opt_str(tr, "prompt") is .Some(v) { out.translation.prompt = v }
+                if core.json.cursor_opt_u64(tr, "timeoutSeconds") is .Some(v) {
+                    out.translation.timeout_seconds = if v > 0xFFFF_FFFFu64 { 300u32 } else { v.to_u32() }
+                }
+            }
+        }
+
+        if root.get_field("screenshot")? is .Some(sc) {
+            if sc.kind()? is .Object {
+                if core.json.cursor_opt_str_vec(sc, "hiddenToolbarItems") is .Some(items) {
+                    out.screenshot.hidden_toolbar_items = items
+                }
+                if core.json.cursor_opt_str(sc, "saveDir") is .Some(d) {
+                    if !d.is_empty() { out.screenshot.save_dir = .Some(d) }
+                }
+                if sc.get_field("annotation")? is .Some(ann) {
+                    if ann.kind()? is .Object {
+                        if core.json.cursor_opt_f64(ann, "strokeWidth") is .Some(v) {
+                            out.screenshot.annotation.stroke_width = v.to_f32()
+                        }
+                        if core.json.cursor_opt_str(ann, "strokeColor") is .Some(v) {
+                            out.screenshot.annotation.stroke_color = v
+                        }
+                        if core.json.cursor_opt_u64(ann, "mosaicBlock") is .Some(v) {
+                            out.screenshot.annotation.mosaic_block = if v > 0xFFFF_FFFFu64 { 64u32 } else { v.to_u32() }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.get_field("hotkeys")? is .Some(hk) {
+            if hk.kind()? is .Object {
+                if core.json.cursor_opt_str(hk, "region") is .Some(v) { out.hotkeys.region_key = v }
+                if core.json.cursor_opt_str(hk, "copyOnly") is .Some(v) { out.hotkeys.copy_only = v }
+                if core.json.cursor_opt_str(hk, "fullscreen") is .Some(v) { out.hotkeys.fullscreen = v }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { out } else { core.config.Settings.defaults() }
+}
+
+/// Serializes `Settings` to pretty-printed camelCase JSON matching `%LOCALAPPDATA%\Zshot\settings.json`.
+pub fn serialize_settings(s: core.config.Settings) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_object("ocr") { mut w =>
+            match s.ocr.models_dir {
+                .Some(dir) => w.field_str("modelsDir", dir)
+                .None => w.field_null("modelsDir")
+            }
+            w.field_bool("fast", s.ocr.fast)
+        }
+        w.field_object("translation") { mut w =>
+            w.field_str("baseUrl", s.translation.base_url)
+            w.field_str("model", s.translation.model)
+            w.field_str("targetLanguage", s.translation.target_language)
+            w.field_str("prompt", s.translation.prompt)
+            w.field_u64("timeoutSeconds", s.translation.timeout_seconds.to_u64())
+        }
+        w.field_object("screenshot") { mut w =>
+            w.field_array("hiddenToolbarItems") { mut w =>
+                for i in 0u64..s.screenshot.hidden_toolbar_items.len() {
+                    w.str(s.screenshot.hidden_toolbar_items[i])
+                }
+            }
+            match s.screenshot.save_dir {
+                .Some(dir) => w.field_str("saveDir", dir)
+                .None => w.field_null("saveDir")
+            }
+            w.field_object("annotation") { mut w =>
+                w.field_f64("strokeWidth", s.screenshot.annotation.stroke_width.to_f64())
+                w.field_str("strokeColor", s.screenshot.annotation.stroke_color)
+                w.field_u64("mosaicBlock", s.screenshot.annotation.mosaic_block.to_u64())
+            }
+        }
+        w.field_object("hotkeys") { mut w =>
+            w.field_str("region", s.hotkeys.region_key)
+            w.field_str("copyOnly", s.hotkeys.copy_only)
+            w.field_str("fullscreen", s.hotkeys.fullscreen)
+        }
+    }
+    let compact = w.finish()
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
+/// Returns `%LOCALAPPDATA%\Zshot`.
+pub fn data_dir() -> str needs { std.sys.Env } fails { core.error.ZshotError } {
+    let .Some(base) = std.sys.Env.var("LOCALAPPDATA") else {
+        fail core.error.ZshotError.config("LOCALAPPDATA is not set")
+    }
+    join_win_path(base, "Zshot")
+}
+
+/// Returns `%LOCALAPPDATA%\Zshot\settings.json`.
+pub fn settings_path() -> str needs { std.sys.Env } fails { core.error.ZshotError } {
+    let dir = core.config.data_dir()?
+    join_win_path(dir, "settings.json")
+}
+
+/// Loads `%LOCALAPPDATA%\Zshot\settings.json`, falling back to defaults if missing or invalid.
+pub fn load_settings() -> core.config.Settings needs { std.sys.Env, std.sys.Fs } {
+    let path = try { core.config.settings_path()? } catch { core.error.ZshotError { .. } => return core.config.Settings.defaults() }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return core.config.Settings.defaults()
+        std.Malformed { .. } => return core.config.Settings.defaults()
+    }
+    core.config.parse_settings(text)
+}
+
+/// Atomically writes `settings.json`, creating `%LOCALAPPDATA%\Zshot` if needed.
+pub fn save_settings(s: core.config.Settings) needs { std.sys.Env, std.sys.Fs } fails { core.error.ZshotError } {
+    let dir = core.config.data_dir()?
+    let path = join_win_path(dir, "settings.json")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let body = core.config.serialize_settings(s)
+        std.sys.Fs.write_atomic(path, body)?
+    } catch {
+        std.sys.IoError { .. } => fail core.error.ZshotError.io("failed to write settings.json")
+    }
+}
+
+/// Joins a Windows directory and child component cleanly.
+pub fn join_win_path(base: str, child: str) -> str {
+    if base.is_empty() { return child.clone() }
+    if base.ends_with("\\") || base.ends_with("/") {
+        "$base$child"
+    } else {
+        "$base\\$child"
+    }
+}
+
+/// Default screenshot directory `<Pictures>\Zshot`.
+pub fn default_save_dir(pictures_dir: str) -> str {
+    core.config.join_win_path(pictures_dir, "Zshot")
+}
+
+/// Resolves configured `screenshot.save_dir`, falling back to `<Pictures>\Zshot`.
+pub fn resolve_save_dir(s: core.config.Settings, pictures_dir: str) -> str {
+    match s.screenshot.save_dir {
+        .Some(dir) => if dir.trim().is_empty() { core.config.default_save_dir(pictures_dir) } else { dir.clone() }
+        .None => core.config.default_save_dir(pictures_dir)
+    }
+}
+
+priv fn push_pad2(mut out: std.bytes.Bytes, v: u32) {
+    let d1 = ((v / 10u32) % 10u32).to_u8() + 48u8
+    let d2 = (v % 10u32).to_u8() + 48u8
+    out.push_byte(d1)
+    out.push_byte(d2)
+}
+
+priv fn push_pad4(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v / 1000u32) % 10u32).to_u8() + 48u8)
+    out.push_byte(((v / 100u32) % 10u32).to_u8() + 48u8)
+    out.push_byte(((v / 10u32) % 10u32).to_u8() + 48u8)
+    out.push_byte((v % 10u32).to_u8() + 48u8)
+}
+
+/// Formats `Zshot_YYYYMMDD_HHMMSS` (matching Rust `app::default_png_path`).
+pub fn format_screenshot_stem(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_str("Zshot_")
+    push_pad4(mut b, year)
+    push_pad2(mut b, month)
+    push_pad2(mut b, day)
+    b.push_byte(95u8) // '_'
+    push_pad2(mut b, hour)
+    push_pad2(mut b, minute)
+    push_pad2(mut b, second)
+    b.to_str() ?? "Zshot_00000000_000000"
+}
+
+/// Picks `<dir>\<stem>.png`, or `<stem>_2.png`, `<stem>_3.png`, ... on collision.
+pub fn unique_png_path(dir: str, stem: str) -> str needs { std.sys.Fs } {
+    let first = core.config.join_win_path(dir, "$stem.png")
+    if !(std.sys.Fs.exists(first) ?? false) {
+        return first
+    }
+    let n: u64 = 2u64
+    while n < 100_000u64 {
+        let cand = core.config.join_win_path(dir, "${stem}_${n}.png")
+        if !(std.sys.Fs.exists(cand) ?? false) {
+            return cand
+        }
+        n += 1u64
+    }
+    first
+}
+
+test "default settings values and missing/broken fallback" {
+    let bads: Vec<str> = ["", "not json", "{", "[]"]
+    for i in 0u64..bads.len() {
+        let s = core.config.parse_settings(bads[i])
+        assert s.translation.model == "gpt-4o-mini"
+        assert s.translation.target_language == "zh-CN"
+        assert s.translation.timeout_seconds == 30u32
+        assert s.translation.base_url == ""
+        assert s.ocr.models_dir.is_none()
+        assert !s.ocr.fast
+        assert s.screenshot.hidden_toolbar_items.is_empty()
+        assert s.hotkeys.region_key == "Ctrl+Alt+A"
+    }
+}
+
+test "absent fields keep defaults and camelCase keys parse" {
+    let partial = core.config.parse_settings("{\"translation\":{\"baseUrl\":\"https://api.example.com/v1\"}}")
+    assert partial.translation.base_url == "https://api.example.com/v1"
+    assert partial.translation.model == "gpt-4o-mini"
+    assert partial.translation.timeout_seconds == 30u32
+
+    let full = core.config.parse_settings(
+        "{\"ocr\":{\"modelsDir\":\"D:/models/v6\",\"fast\":true},\"screenshot\":{\"hiddenToolbarItems\":[\"text\",\"redo\"],\"saveDir\":\"D:/Shots\"},\"translation\":{\"baseUrl\":\"https://x/v1\",\"model\":\"qwen-plus\",\"targetLanguage\":\"en\",\"prompt\":\"be terse\",\"timeoutSeconds\":5},\"hotkeys\":{\"region\":\"Ctrl+Shift+A\",\"copyOnly\":\"Ctrl+Shift+W\",\"fullscreen\":\"F12\"}}"
+    )
+    assert full.ocr.models_dir == .Some("D:/models/v6")
+    assert full.ocr.fast
+    assert full.screenshot.hidden_toolbar_items.len() == 2u64
+    assert full.screenshot.hidden_toolbar_items[0] == "text"
+    assert full.screenshot.hidden_toolbar_items[1] == "redo"
+    assert full.screenshot.save_dir == .Some("D:/Shots")
+    assert full.translation.base_url == "https://x/v1"
+    assert full.translation.model == "qwen-plus"
+    assert full.translation.target_language == "en"
+    assert full.translation.prompt == "be terse"
+    assert full.translation.timeout_seconds == 5u32
+    assert full.hotkeys.region_key == "Ctrl+Shift+A"
+    assert full.hotkeys.copy_only == "Ctrl+Shift+W"
+    assert full.hotkeys.fullscreen == "F12"
+}
+
+test "settings serialize round trip preserves region mapping" {
+    let before = core.config.Settings.defaults()
+    before.translation.base_url = "https://x/v1"
+    before.translation.prompt = "be terse"
+    before.screenshot.hidden_toolbar_items = ["text"]
+    before.ocr.models_dir = .Some("D:/models/v6")
+    before.ocr.fast = true
+    before.hotkeys.region_key = "Alt+Q"
+
+    let json = core.config.serialize_settings(before)
+    assert json.contains("\"region\":")
+    let after = core.config.parse_settings(json)
+    assert after.translation.base_url == "https://x/v1"
+    assert after.translation.prompt == "be terse"
+    assert after.translation.model == "gpt-4o-mini"
+    assert after.translation.timeout_seconds == 30u32
+    assert after.screenshot.hidden_toolbar_items.len() == 1u64
+    assert after.screenshot.hidden_toolbar_items[0] == "text"
+    assert after.ocr.models_dir == .Some("D:/models/v6")
+    assert after.ocr.fast
+    assert after.screenshot.annotation.stroke_color == "#FA3C3C"
+    assert after.hotkeys.region_key == "Alt+Q"
+}
+
+test "hex color parsing, formatting, and clamping" {
+    assert core.config.parse_hex_color("#FA3C3C") == .Some(0xFFFA_3C3Cu32)
+    assert core.config.parse_hex_color("fa3c3c") == .Some(0xFFFA_3C3Cu32)
+    assert core.config.parse_hex_color("#80FA3C3C") == .Some(0x80FA_3C3Cu32)
+    assert core.config.parse_hex_color("red").is_none()
+    assert core.config.parse_hex_color("#12345").is_none()
+    assert core.config.format_hex_color(0xFFFA_3C3Cu32) == "#FA3C3C"
+    assert core.config.format_hex_color(0x80FA_3C3Cu32) == "#80FA3C3C"
+
+    let extreme = core.config.AnnotationConfig {
+        stroke_width: 999.0,
+        stroke_color: "",
+        mosaic_block: 0u32,
+    }
+    assert extreme.clamped_stroke_width() == 20.0
+    assert extreme.clamped_mosaic_block() == 4u32
+    assert extreme.stroke_argb() == core.config.DEFAULT_STROKE_ARGB
+}
+
+test "screenshot stem and unique path deduplication" {
+    let stem = core.config.format_screenshot_stem(2026u32, 8u32, 28u32, 14u32, 30u32, 52u32)
+    assert stem == "Zshot_20260828_143052"
+
+    provide { std.sys.MemFs } {
+        let dir = "C:\\Shots"
+        std.sys.Fs.make_dir_all(dir)?
+        let p1 = core.config.unique_png_path(dir, stem)
+        assert p1 == "C:\\Shots\\Zshot_20260828_143052.png"
+        std.sys.write_text(p1, "")?
+        let p2 = core.config.unique_png_path(dir, stem)
+        assert p2 == "C:\\Shots\\Zshot_20260828_143052_2.png"
+        std.sys.write_text(p2, "")?
+        let p3 = core.config.unique_png_path(dir, stem)
+        assert p3 == "C:\\Shots\\Zshot_20260828_143052_3.png"
+    }
+}
+
+test "save_settings and load_settings round trip in memory fs" {
+    provide { std.sys.SystemEnv, std.sys.MemFs } {
+        let s = core.config.Settings.defaults()
+        s.ocr.fast = true
+        s.translation.model = "qwen-max"
+        s.hotkeys.region_key = "Ctrl+Shift+S"
+        core.config.save_settings(s)?
+        let loaded = core.config.load_settings()
+        assert loaded.ocr.fast
+        assert loaded.translation.model == "qwen-max"
+        assert loaded.hotkeys.region_key == "Ctrl+Shift+S"
+    }
+}

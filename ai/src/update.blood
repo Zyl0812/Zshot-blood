@@ -1,0 +1,182 @@
+namespace ai.update
+
+pub const GITHUB_REPO: str = "Zyl0812/Zshot-blood"
+pub const APP_VERSION: str = "0.3.0"
+pub const TIMEOUT_MS: u32 = 15000
+
+@derive(Eq, Show)
+pub struct Release {
+    pub version: str
+    pub url: str
+}
+
+/// Strips a leading `v` or `V` prefix (after trimming whitespace).
+pub fn strip_v_prefix(tag: str) -> str {
+    let t = tag.trim()
+    if t.len() > 0u64 {
+        let b = t.byte(0u64)
+        if b == 118u8 || b == 86u8 {
+            return t[1u64..t.len()].clone()
+        }
+    }
+    t
+}
+
+/// Parses dotted semver components `[major, minor, patch]`, ignoring leading `v`/`V` and `-suffix`/`+build`.
+pub fn parse_semver_parts(v: str) -> [u64; 3] {
+    let s = ai.update.strip_v_prefix(v)
+    let out: [u64; 3] = [0u64, 0u64, 0u64]
+    let slot: u64 = 0
+    let start: u64 = 0
+    let n = s.len()
+
+    for i in 0u64..=n {
+        let is_sep = i == n
+        if !is_sep {
+            let b = s.byte(i)
+            if b == 46u8 || b == 45u8 || b == 43u8 { // '.', '-', '+'
+                is_sep = true
+            }
+        }
+        if is_sep {
+            if slot < 3u64 {
+                let piece = s[start..i]
+                let parsed = try {
+                    std.num.parse_u64(piece)?
+                } catch {
+                    std.Malformed { .. } => 0u64
+                    std.Overflow { .. } => 0u64
+                }
+                out[slot] = parsed
+                slot += 1u64
+            }
+            if i < n && (s.byte(i) == 45u8 || s.byte(i) == 43u8) {
+                // Stop before pre-release / build metadata so "0.3.0-beta" == [0, 3, 0].
+                break
+            }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+/// True when `candidate` sorts strictly after `current`.
+pub fn is_newer(current: str, candidate: str) -> bool {
+    if candidate.trim().is_empty() {
+        return false
+    }
+    let cur = ai.update.parse_semver_parts(current)
+    let cand = ai.update.parse_semver_parts(candidate)
+    if cand[0u64] != cur[0u64] { return cand[0u64] > cur[0u64] }
+    if cand[1u64] != cur[1u64] { return cand[1u64] > cur[1u64] }
+    cand[2u64] > cur[2u64]
+}
+
+/// Parses GitHub Releases `/releases/latest` JSON payload into a `Release`.
+pub fn parse_github_release(json: str) -> ai.update.Release fails { core.error.ZshotError } {
+    let parsed: Option<(str, str)> = try {
+        let root = std.json.Cursor.new(json)
+        let tag = root.opt_str("tag_name")? ?? ""
+        let url = root.opt_str("html_url")? ?? ""
+        .Some((move tag, move url))
+    } catch {
+        std.json.Bad { .. } => fail core.error.ZshotError.new("发布信息不是有效的 JSON")
+    }
+
+    let .Some((tag, url)) = parsed else {
+        fail core.error.ZshotError.new("发布信息不是有效的 JSON")
+    }
+    if tag.trim().is_empty() || url.trim().is_empty() {
+        fail core.error.ZshotError.new("发布信息缺少 tag_name 或 html_url")
+    }
+    ai.update.Release {
+        version: ai.update.strip_v_prefix(tag),
+        url: url.trim(),
+    }
+}
+
+/// Blocking GitHub Releases latest check. Call off the UI thread.
+pub fn check_latest() -> ai.update.Release needs { native_ai.net.NetSys } fails { core.error.ZshotError } {
+    let url = "https://api.github.com/repos/${ai.update.GITHUB_REPO}/releases/latest"
+    let headers = "Accept: application/vnd.github+json\r\nUser-Agent: Zshot\r\n"
+
+    let buf: Vec<u8> = Vec.with_capacity(262144u64)
+    for _ in 0u64..262144u64 { buf.push(0u8) }
+    let res = native_ai.net.HttpResult {}
+    let ok = native_ai.net.NetSys.http_request(
+        native_ai.net.HTTP_GET,
+        url,
+        headers,
+        "",
+        ai.update.TIMEOUT_MS,
+        mut buf,
+        mut res,
+    )
+    if ok == 0i32 {
+        fail core.error.ZshotError.new("检查更新失败（WinHTTP ${res.win32_error}）")
+    }
+    if res.status_code < 200u32 || res.status_code >= 300u32 {
+        fail core.error.ZshotError.new("检查更新失败（HTTP ${res.status_code}）")
+    }
+    if res.truncated != 0u32 {
+        fail core.error.ZshotError.new("发布信息过大被截断（超过 256 KB）")
+    }
+    let body = try {
+        std.text.from_utf8_slice(buf[0u64..res.body_len])?
+    } catch {
+        std.Malformed { .. } => fail core.error.ZshotError.new("发布信息不是有效的 UTF-8")
+    }
+    ai.update.parse_github_release(body)?
+}
+
+/// Opens a release page URL in the system browser via ShellExecuteW.
+pub fn open_release_page(url: str) needs { native_ai.net.NetSys } fails { core.error.ZshotError } {
+    let ok = native_ai.net.NetSys.open_url(url)
+    if ok == 0i32 {
+        fail core.error.ZshotError.new("无法打开发布页面")
+    }
+}
+
+test "update semver comparison matches Rust parity and APP_VERSION" {
+    assert ai.update.is_newer("0.1.0", "v0.2.0")
+    assert ai.update.is_newer("0.1.9", "0.2")
+    assert !ai.update.is_newer("0.1.0", "0.1.0")
+    assert !ai.update.is_newer("0.1", "v0.1.0")
+    assert !ai.update.is_newer("0.1.0", "0.1.0-beta")
+
+    assert ai.update.is_newer(ai.update.APP_VERSION, "0.3.1")
+    assert ai.update.is_newer(ai.update.APP_VERSION, "0.10.0")
+    assert ai.update.is_newer(ai.update.APP_VERSION, "v0.4.0")
+    assert ai.update.is_newer(ai.update.APP_VERSION, "1.0.0")
+    assert !ai.update.is_newer(ai.update.APP_VERSION, "v0.3.0")
+    assert !ai.update.is_newer(ai.update.APP_VERSION, "0.2.9")
+    assert !ai.update.is_newer(ai.update.APP_VERSION, "")
+}
+
+test "update parses GitHub release JSON" {
+    let payload = "{\"tag_name\":\"v0.4.0\",\"html_url\":\"https://github.com/Zyl0812/Zshot-blood/releases/tag/v0.4.0\",\"name\":\"Zshot-blood 0.4.0\"}"
+    let rel = try {
+        ai.update.parse_github_release(payload)?
+    } catch {
+        core.error.ZshotError { .. } => ai.update.Release { version: "", url: "" }
+    }
+    assert rel.version == "0.4.0"
+    assert rel.url == "https://github.com/Zyl0812/Zshot-blood/releases/tag/v0.4.0"
+    assert ai.update.is_newer(ai.update.APP_VERSION, rel.version)
+
+    let missing_err = try {
+        let _ = ai.update.parse_github_release("{\"tag_name\":\"v0.4.0\"}")?
+        false
+    } catch {
+        core.error.ZshotError { .. } => true
+    }
+    assert missing_err
+
+    let bad_json_err = try {
+        let _ = ai.update.parse_github_release("{broken")?
+        false
+    } catch {
+        core.error.ZshotError { .. } => true
+    }
+    assert bad_json_err
+}

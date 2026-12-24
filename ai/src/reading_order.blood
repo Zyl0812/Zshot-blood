@@ -1,0 +1,273 @@
+namespace ai.reading_order
+
+/// A 2D polygon vertex in image coordinates.
+@derive(Copy, Eq)
+pub struct Point2 {
+    pub x: f64
+    pub y: f64
+}
+
+/// One detected text block: recognized text plus its detection polygon.
+pub struct Block {
+    pub text: str
+    pub poly: Vec<ai.reading_order.Point2>
+}
+
+/// Compact axis-aligned text block kept compatible with callers using (x, y, h).
+pub struct TextBlock {
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub h: f32
+}
+
+@derive(Copy)
+priv struct SortItem {
+    idx: u64
+    cx: f64
+    cy: f64
+    h: f64
+}
+
+pub fn Block.centroid(b: ai.reading_order.Block) -> (f64, f64) {
+    let n = b.poly.len()
+    if n == 0u64 {
+        return (0.0f64, 0.0f64)
+    }
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for i in 0u64..n {
+        sx += b.poly[i].x
+        sy += b.poly[i].y
+    }
+    let nf = n.to_f64()
+    (sx / nf, sy / nf)
+}
+
+pub fn Block.height(b: ai.reading_order.Block) -> f64 {
+    let n = b.poly.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for i in 0u64..n {
+        let y = b.poly[i].y
+        if std.f64.is_finite(y) {
+            if y < min_y { min_y = y }
+            if y > max_y { max_y = y }
+        }
+    }
+    if std.f64.is_finite(min_y) && std.f64.is_finite(max_y) {
+        max_y - min_y
+    } else {
+        0.0f64
+    }
+}
+
+priv fn cmp_f64_total(a: f64, b: f64) -> Ordering {
+    let a_nan = std.f64.is_nan(a)
+    let b_nan = std.f64.is_nan(b)
+    if a_nan && b_nan { return .Equal }
+    if a_nan { return .Greater }
+    if b_nan { return .Less }
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn median_height_items(items: [SortItem]) -> f64 {
+    let heights: Vec<f64> = []
+    for i in 0u64..items.len() {
+        let h = items[i].h
+        if h > 0.0f64 {
+            heights.push(h)
+        }
+    }
+    if heights.len() == 0u64 {
+        return 16.0f64
+    }
+    heights.sort_by { a, b => cmp_f64_total(a, b) }
+    heights[heights.len() / 2u64]
+}
+
+priv fn group_and_join(items_in: [SortItem], texts: [str]) -> str {
+    let n = items_in.len()
+    if n == 0u64 {
+        return ""
+    }
+    if n == 1u64 {
+        let t = texts[items_in[0u64].idx]
+        if t.trim().is_empty() {
+            return ""
+        }
+        return t.clone()
+    }
+
+    // 8px floor keeps tiny detections from each becoming their own line.
+    let threshold = std.f64.max(median_height_items(items_in) * 0.6f64, 8.0f64)
+
+    let ordered: Vec<SortItem> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let it = items_in[i]
+        ordered.push(SortItem { idx: it.idx, cx: it.cx, cy: it.cy, h: it.h })
+    }
+    ordered.sort_by { a, b =>
+        let cy_ord = cmp_f64_total(a.cy, b.cy)
+        match cy_ord {
+            .Equal => cmp_f64_total(a.cx, b.cx)
+            other => other
+        }
+    }
+
+    let lines: Vec<Vec<SortItem>> = []
+    let line_sum_y: Vec<f64> = []
+
+    for i in 0u64..ordered.len() {
+        let item = ordered[i]
+        let same_line = false
+        if lines.len() > 0u64 {
+            let last_i = lines.len() - 1u64
+            let mean_y = line_sum_y[last_i] / lines[last_i].len().to_f64()
+            if std.f64.abs(item.cy - mean_y) <= threshold {
+                same_line = true
+            }
+        }
+        if same_line {
+            let last_i = lines.len() - 1u64
+            lines[last_i].push(SortItem { idx: item.idx, cx: item.cx, cy: item.cy, h: item.h })
+            line_sum_y[last_i] = line_sum_y[last_i] + item.cy
+        } else {
+            let new_line: Vec<SortItem> = [SortItem { idx: item.idx, cx: item.cx, cy: item.cy, h: item.h }]
+            lines.push(move new_line)
+            line_sum_y.push(item.cy)
+        }
+    }
+
+    let out: str = ""
+    for li in 0u64..lines.len() {
+        lines[li].sort_by { a, b => cmp_f64_total(a.cx, b.cx) }
+        if li > 0u64 {
+            out.push("\n")
+        }
+        let first_word = true
+        for wi in 0u64..lines[li].len() {
+            let t = texts[lines[li][wi].idx]
+            if !t.trim().is_empty() {
+                if !first_word {
+                    out.push(" ")
+                }
+                out.push(t)
+                first_word = false
+            }
+        }
+    }
+    out
+}
+
+/// Groups polygon-backed blocks into reading-order plain text (exact parity with `ocr/reading_order.rs`).
+pub fn to_plain_text_blocks(blocks: [ai.reading_order.Block]) -> str {
+    let n = blocks.len()
+    if n == 0u64 {
+        return ""
+    }
+    let items: Vec<SortItem> = Vec.with_capacity(n)
+    let texts: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let (cx, cy) = blocks[i].centroid()
+        let h = blocks[i].height()
+        items.push(SortItem { idx: i, cx, cy, h })
+        texts.push(blocks[i].text.clone())
+    }
+    group_and_join(items, texts)
+}
+
+/// Groups compact `TextBlock` items into reading-order plain text.
+pub fn to_plain_text(blocks: [ai.reading_order.TextBlock]) -> str {
+    let n = blocks.len()
+    if n == 0u64 {
+        return ""
+    }
+    let items: Vec<SortItem> = Vec.with_capacity(n)
+    let texts: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let b = blocks[i]
+        items.push(SortItem {
+            idx: i,
+            cx: b.x.to_f64(),
+            cy: b.y.to_f64() + b.h.to_f64() * 0.5f64,
+            h: b.h.to_f64(),
+        })
+        texts.push(b.text.clone())
+    }
+    group_and_join(items, texts)
+}
+
+priv fn make_box_block(text: str, x: f64, y: f64, w: f64, h: f64) -> ai.reading_order.Block {
+    ai.reading_order.Block {
+        text: text.clone(),
+        poly: [
+            ai.reading_order.Point2 { x, y },
+            ai.reading_order.Point2 { x: x + w, y },
+            ai.reading_order.Point2 { x: x + w, y: y + h },
+            ai.reading_order.Point2 { x, y: y + h },
+        ],
+    }
+}
+
+test "reading order empty and single blocks" {
+    let empty: Vec<ai.reading_order.Block> = []
+    assert ai.reading_order.to_plain_text_blocks(empty) == ""
+    let single: Vec<ai.reading_order.Block> = [make_box_block("只有一行", 0.0, 0.0, 100.0, 20.0)]
+    assert ai.reading_order.to_plain_text_blocks(single) == "只有一行"
+}
+
+test "reading order boxes on one row join left to right" {
+    let blocks: Vec<ai.reading_order.Block> = [
+        make_box_block("World", 120.0, 10.0, 80.0, 20.0),
+        make_box_block("Hello", 10.0, 12.0, 80.0, 20.0),
+    ]
+    assert ai.reading_order.to_plain_text_blocks(blocks) == "Hello World"
+}
+
+test "reading order rows beyond threshold become separate lines" {
+    let blocks: Vec<ai.reading_order.Block> = [
+        make_box_block("second", 10.0, 100.0, 80.0, 20.0),
+        make_box_block("first", 10.0, 10.0, 80.0, 20.0),
+    ]
+    assert ai.reading_order.to_plain_text_blocks(blocks) == "first\nsecond"
+}
+
+test "reading order slightly ragged row stays one line" {
+    let blocks: Vec<ai.reading_order.Block> = [
+        make_box_block("a", 10.0, 10.0, 20.0, 20.0),
+        make_box_block("b", 40.0, 14.0, 20.0, 20.0),
+        make_box_block("c", 70.0, 18.0, 20.0, 20.0),
+    ]
+    assert ai.reading_order.to_plain_text_blocks(blocks) == "a b c"
+}
+
+test "reading order blank text is dropped" {
+    let blocks: Vec<ai.reading_order.Block> = [
+        make_box_block("  ", 10.0, 10.0, 20.0, 20.0),
+        make_box_block("kept", 40.0, 10.0, 20.0, 20.0),
+    ]
+    assert ai.reading_order.to_plain_text_blocks(blocks) == "kept"
+}
+
+test "reading order degenerate polygons do not panic" {
+    let blocks: Vec<ai.reading_order.Block> = [
+        ai.reading_order.Block { text: "no poly", poly: [] },
+        make_box_block("real", 10.0, 200.0, 20.0, 20.0),
+    ]
+    assert ai.reading_order.to_plain_text_blocks(blocks) == "no poly\nreal"
+}
+
+test "reading order compact text blocks" {
+    let bs: Vec<ai.reading_order.TextBlock> = [
+        ai.reading_order.TextBlock { text: "world", x: 100.0, y: 10.0, h: 16.0 },
+        ai.reading_order.TextBlock { text: "hello", x: 10.0, y: 12.0, h: 16.0 },
+        ai.reading_order.TextBlock { text: "next", x: 10.0, y: 50.0, h: 16.0 },
+    ]
+    assert ai.reading_order.to_plain_text(bs) == "hello world\nnext"
+}
