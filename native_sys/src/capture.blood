@@ -73,11 +73,18 @@ pub extern service CaptureSys {
     ) -> u64 = "zshot_cap_live_grab_region"
 
     fn warp_shader_test() -> i32 = "zshot_cap_warp_shader_test"
+    fn warp_rotation_test() -> i32 = "zshot_cap_warp_rotation_test"
 }
 
 test "capture WARP golden precompiled DXBC white_lift and tonemap shader" {
     provide { native_sys.capture.CaptureSys } {
         assert native_sys.capture.CaptureSys.warp_shader_test() == 1i32
+    }
+}
+
+test "capture WARP DXGI_MODE_ROTATION 0/90/180/270, HDR FP16 rotation, and negative-origin portrait composite" {
+    provide { native_sys.capture.CaptureSys } {
+        assert native_sys.capture.CaptureSys.warp_rotation_test() == 1i32
     }
 }
 

@@ -306,6 +306,14 @@ pub extern service RenderSys {
     fn create_test_texture(ren: u64, w: u32, h: u32, argb: u32) -> u64 = "zshot_ren_create_test_texture"
     fn release_test_texture(tex: u64) = "zshot_ren_release_test_texture"
     fn verify_overlay_invariants(overlay: u64) -> u32 = "zshot_ren_verify_overlay_invariants"
+    fn overlay_get_rect(
+        overlay: u64,
+        mut out_x: i32,
+        mut out_y: i32,
+        mut out_w: i32,
+        mut out_h: i32,
+    ) -> i32 = "zshot_ren_overlay_get_rect"
+    fn win_icon_flags(win_handle: u64) -> u32 = "zshot_ren_win_icon_flags"
 
     @c_symbol("zshot_ren_cb_test_event")
     fn test_event_cb_sym() -> std.ffi.CFn<fn(native_render.UiEvent, u64)>
@@ -1224,6 +1232,48 @@ test "regression overlay_show_freeze with present false fires sentinel once" {
             }
         }
         assert sentinels_2 == 0u32
+
+        native_render.RenderSys.overlay_hide(ren, ov)
+        native_render.RenderSys.release_test_texture(tex)
+        native_render.RenderSys.overlay_destroy(ren, ov)
+        native_render.RenderSys.shutdown(ren)
+    }
+}
+
+test "regression negative origin multi-monitor overlay and settings icon fallback" {
+    provide { native_render.RenderSys } {
+        let ren = native_render.RenderSys.init(0u64)
+        assert ren != 0u64
+
+        // Settings opens cleanly and win_icon_flags returns valid bitmask (0..3; 3 when PE icon #1 stamped, 0 fallback in unstamped test exe)
+        let sw = native_render.RenderSys.settings_open(ren, 800, 600, 720, 480)
+        assert sw != 0u64
+        let icon_flags = native_render.RenderSys.win_icon_flags(sw)
+        assert icon_flags <= 3u32
+        native_render.RenderSys.settings_close(ren, sw)
+
+        // Simulate negative-origin multi-monitor virtual desktop (e.g. portrait monitor left of primary at x=-320)
+        let ov = native_render.RenderSys.overlay_create(ren)
+        assert ov != 0u64
+        let tex = native_render.RenderSys.create_test_texture(ren, 960u32, 640u32, 0xFF2288CCu32)
+        assert tex != 0u64
+        assert native_render.RenderSys.overlay_show_freeze(ren, ov, tex, -320, -40, 960, 640) == 1i32
+
+        let rx: i32 = 0
+        let ry: i32 = 0
+        let rw: i32 = 0
+        let rh: i32 = 0
+        assert native_render.RenderSys.overlay_get_rect(ov, mut rx, mut ry, mut rw, mut rh) == 1i32
+        assert rx == -320 && ry == -40 && rw == 960 && rh == 640
+
+        let dl = native_render.DrawList.new()
+        dl.magnifier(20.0, 20.0, 150.0, 150.0, 100.0, 100.0, 10.0, true)
+        assert dl.present(ren, ov, false)
+        let cx: i32 = -1
+        let cy: i32 = -1
+        let argb: u32 = 0u32
+        assert native_render.RenderSys.overlay_cached_pixel(ov, mut cx, mut cy, mut argb) == 1i32
+        assert cx == 100 && cy == 100 && argb == 0xFF2288CCu32
 
         native_render.RenderSys.overlay_hide(ren, ov)
         native_render.RenderSys.release_test_texture(tex)

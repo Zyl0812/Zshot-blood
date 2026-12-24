@@ -89,6 +89,11 @@ uint64_t zshot_cap_live_grab_region(
 // Returns 1 on pass, 0 on fail.
 int32_t  zshot_cap_warp_shader_test(void);
 
+// WARP rotation self-test verifying all 4 DXGI_MODE_ROTATION modes (IDENTITY/90/180/270) on an
+// asymmetric 64x32 -> 32x64 texture (BGRA8 + FP16 HDR) and negative-origin multi-monitor compositing.
+// Returns 1 on pass, 0 on fail.
+int32_t  zshot_cap_warp_rotation_test(void);
+
 #ifdef __cplusplus
 }
 #endif

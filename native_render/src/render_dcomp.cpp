@@ -20,6 +20,7 @@ namespace {
 
 static constexpr DWORD ZSHOT_WDA_EXCLUDEFROMCAPTURE = 0x00000011u;
 static constexpr DWORD ZSHOT_DWMWA_USE_IMMERSIVE_DARK_MODE = 20u;
+static constexpr UINT ZSHOT_WM_DPICHANGED = 0x02E0u;
 static constexpr size_t ZSHOT_EV_RING_CAP = 512u;
 static constexpr size_t ZSHOT_TEXT_FMT_CACHE_CAP = 32u;
 static constexpr size_t ZSHOT_IME_BUF_CAP = 1024u;
@@ -91,6 +92,41 @@ static uint32_t get_dpi_for_hwnd(HWND hwnd) {
         if (dpi >= 48u && dpi <= 960u) return dpi;
     }
     return 96u;
+}
+
+static int get_system_metric_for_hwnd(HWND hwnd, int metric) {
+    using GetSystemMetricsForDpiFn = int(WINAPI *)(int, UINT);
+    static GetSystemMetricsForDpiFn fn = nullptr;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) {
+            fn = reinterpret_cast<GetSystemMetricsForDpiFn>(GetProcAddress(u32, "GetSystemMetricsForDpi"));
+        }
+    }
+    if (fn && hwnd) {
+        UINT dpi = get_dpi_for_hwnd(hwnd);
+        int v = fn(metric, dpi);
+        if (v > 0) return v;
+    }
+    return GetSystemMetrics(metric);
+}
+
+static void load_app_icons(HWND hwnd, HICON *out_big, HICON *out_sm) {
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    int cx_big = get_system_metric_for_hwnd(hwnd, SM_CXICON);
+    int cy_big = get_system_metric_for_hwnd(hwnd, SM_CYICON);
+    int cx_sm = get_system_metric_for_hwnd(hwnd, SM_CXSMICON);
+    int cy_sm = get_system_metric_for_hwnd(hwnd, SM_CYSMICON);
+    HICON big = reinterpret_cast<HICON>(LoadImageW(
+        hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, cx_big, cy_big, LR_DEFAULTCOLOR | LR_SHARED
+    ));
+    HICON sm = reinterpret_cast<HICON>(LoadImageW(
+        hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, cx_sm, cy_sm, LR_DEFAULTCOLOR | LR_SHARED
+    ));
+    if (out_big) *out_big = big;
+    if (out_sm) *out_sm = sm;
 }
 
 static size_t utf8_to_wide(const uint8_t *utf8, size_t len, wchar_t *out, size_t out_cap) {
@@ -506,6 +542,25 @@ static LRESULT CALLBACK zshot_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
 
+        case ZSHOT_WM_DPICHANGED:
+            if (win->kind == ZSHOT_WIN_OVERLAY || win->kind == ZSHOT_WIN_PIN || win->kind == ZSHOT_WIN_PIN_TOOLBAR) {
+                // Physical-pixel windows managed directly in virtual-desktop coordinates;
+                // never allow Win32 DPI auto-rescaling across mixed-DPI multi-monitor spans.
+                return 0;
+            }
+            if (win->kind == ZSHOT_WIN_SETTINGS) {
+                HICON hicon_big = nullptr;
+                HICON hicon_sm = nullptr;
+                load_app_icons(hwnd, &hicon_big, &hicon_sm);
+                if (hicon_big) {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hicon_big));
+                }
+                if (hicon_sm) {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hicon_sm));
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+
         case WM_GETMINMAXINFO:
             if (win->kind == ZSHOT_WIN_SETTINGS && (win->min_w > 0 || win->min_h > 0)) {
                 auto *mmi = reinterpret_cast<MINMAXINFO *>(lp);
@@ -774,6 +829,9 @@ static bool register_window_classes() {
     static bool registered = false;
     if (registered) return true;
     HINSTANCE hinst = GetModuleHandleW(nullptr);
+    HICON hicon_big = nullptr;
+    HICON hicon_sm = nullptr;
+    load_app_icons(nullptr, &hicon_big, &hicon_sm);
     const wchar_t *names[3] = {
         L"ZshotOverlayWindow",
         L"ZshotPinWindow",
@@ -785,6 +843,8 @@ static bool register_window_classes() {
         wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = zshot_wndproc;
         wc.hInstance = hinst;
+        wc.hIcon = hicon_big;
+        wc.hIconSm = hicon_sm;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = names[i];
         ATOM atom = RegisterClassExW(&wc);
@@ -2181,7 +2241,7 @@ uint64_t zshot_ren_overlay_create(uint64_t ren_h) {
     win->vy = vy;
     win->width = vw;
     win->height = vh;
-    win->placed_once = true;
+    win->placed_once = false;
     win->cursor_id = ZSHOT_CURSOR_CROSS;
 
     DWORD ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
@@ -2194,6 +2254,14 @@ uint64_t zshot_ren_overlay_create(uint64_t ren_h) {
     if (!win->hwnd) {
         zfree(win);
         return 0;
+    }
+
+    RECT actual = {};
+    if (GetWindowRect(win->hwnd, &actual) &&
+        actual.left == vx && actual.top == vy &&
+        (actual.right - actual.left) == vw &&
+        (actual.bottom - actual.top) == vh) {
+        win->placed_once = true;
     }
 
     SetWindowDisplayAffinity(win->hwnd, ZSHOT_WDA_EXCLUDEFROMCAPTURE);
@@ -2249,7 +2317,12 @@ int32_t zshot_ren_overlay_show_freeze(
     ov->pending_px_y = -1;
     ov->cached_px_argb = 0xFF000000u;
 
-    bool same_rect = ov->placed_once && ov->vx == vx && ov->vy == vy && ov->width == vw && ov->height == vh;
+    RECT cur_rc = {};
+    bool same_rect = ov->placed_once &&
+        ov->vx == vx && ov->vy == vy && ov->width == vw && ov->height == vh &&
+        GetWindowRect(ov->hwnd, &cur_rc) &&
+        cur_rc.left == vx && cur_rc.top == vy &&
+        (cur_rc.right - cur_rc.left) == vw && (cur_rc.bottom - cur_rc.top) == vh;
     ov->vx = vx;
     ov->vy = vy;
     ov->width = vw;
@@ -2272,6 +2345,14 @@ int32_t zshot_ren_overlay_show_freeze(
                 if (sd.Width == fw && sd.Height == fh && sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
                     ren->d3d_ctx->CopyResource(backbuf, src);
                 } else {
+                    if (sd.Width < fw || sd.Height < fh) {
+                        ID3D11RenderTargetView *rtv = nullptr;
+                        if (SUCCEEDED(ren->d3d_device->CreateRenderTargetView(backbuf, nullptr, &rtv)) && rtv) {
+                            const float clear_black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                            ren->d3d_ctx->ClearRenderTargetView(rtv, clear_black);
+                            safe_release(rtv);
+                        }
+                    }
                     UINT cw = (sd.Width < fw) ? sd.Width : fw;
                     UINT ch = (sd.Height < fh) ? sd.Height : fh;
                     D3D11_BOX box = {0, 0, 0, cw, ch, 1};
@@ -2318,6 +2399,17 @@ int32_t zshot_ren_overlay_show_freeze(
         swp_flags |= SWP_NOMOVE | SWP_NOSIZE;
     }
     SetWindowPos(ov->hwnd, HWND_TOPMOST, vx, vy, vw, vh, swp_flags);
+    if (!same_rect) {
+        // Guard against Win11 mixed-DPI single-SetWindowPos clamping when moving across monitors
+        // (e.g. primary 150% -> portrait secondary 100% at negative virtual-screen origin).
+        RECT after_rc = {};
+        if (GetWindowRect(ov->hwnd, &after_rc) &&
+            (after_rc.left != vx || after_rc.top != vy ||
+             (after_rc.right - after_rc.left) != vw ||
+             (after_rc.bottom - after_rc.top) != vh)) {
+            SetWindowPos(ov->hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
     ov->placed_once = true;
     ensure_exclude_from_capture(ov->hwnd);
     ov->pending_commit = true;
@@ -3091,6 +3183,17 @@ uint64_t zshot_ren_settings_open(uint64_t ren_h, int32_t w, int32_t h, int32_t m
         return 0;
     }
 
+    // Bind stamped PE icon resource #1 at window DPI for both titlebar (ICON_SMALL) and taskbar (ICON_BIG).
+    HICON hicon_big = nullptr;
+    HICON hicon_sm = nullptr;
+    load_app_icons(win->hwnd, &hicon_big, &hicon_sm);
+    if (hicon_big) {
+        SendMessageW(win->hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hicon_big));
+    }
+    if (hicon_sm) {
+        SendMessageW(win->hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hicon_sm));
+    }
+
     // Light mode native Win11 titlebar
     BOOL dark_mode = FALSE;
     DwmSetWindowAttribute(win->hwnd, ZSHOT_DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, sizeof(dark_mode));
@@ -3484,6 +3587,35 @@ uint32_t zshot_ren_verify_overlay_invariants(uint64_t overlay_h) {
         bits |= ZSHOT_OV_INV_DISPLAY_HIDE;
     }
     return bits;
+}
+
+int32_t zshot_ren_overlay_get_rect(
+    uint64_t overlay_h, int32_t *out_x, int32_t *out_y, int32_t *out_w, int32_t *out_h
+) {
+    ZshotWindow *ov = as_win(overlay_h);
+    if (!ov || !ov->hwnd) return 0;
+    RECT rc = {};
+    if (!GetWindowRect(ov->hwnd, &rc)) return 0;
+    if (out_x) *out_x = rc.left;
+    if (out_y) *out_y = rc.top;
+    if (out_w) *out_w = rc.right - rc.left;
+    if (out_h) *out_h = rc.bottom - rc.top;
+    return 1;
+}
+
+uint32_t zshot_ren_win_icon_flags(uint64_t win_handle) {
+    ZshotWindow *win = as_win(win_handle);
+    if (!win || !win->hwnd) return 0u;
+    uint32_t flags = 0u;
+    if (SendMessageW(win->hwnd, WM_GETICON, ICON_BIG, 0) != 0 ||
+        GetClassLongPtrW(win->hwnd, GCLP_HICON) != 0) {
+        flags |= 1u;
+    }
+    if (SendMessageW(win->hwnd, WM_GETICON, ICON_SMALL, 0) != 0 ||
+        GetClassLongPtrW(win->hwnd, GCLP_HICONSM) != 0) {
+        flags |= 2u;
+    }
+    return flags;
 }
 
 } // extern "C"

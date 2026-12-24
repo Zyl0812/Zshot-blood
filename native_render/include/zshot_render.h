@@ -287,6 +287,10 @@ uint64_t zshot_ren_last_commit_us(uint64_t ren); // Exact QPC us right after Wai
 uint64_t zshot_ren_create_test_texture(uint64_t ren, uint32_t w, uint32_t h, uint32_t argb);
 void     zshot_ren_release_test_texture(uint64_t tex);
 uint32_t zshot_ren_verify_overlay_invariants(uint64_t overlay);
+int32_t  zshot_ren_overlay_get_rect(
+    uint64_t overlay, int32_t *out_x, int32_t *out_y, int32_t *out_w, int32_t *out_h
+);
+uint32_t zshot_ren_win_icon_flags(uint64_t win_handle); // bit0=big icon, bit1=small icon
 void     zshot_ren_virtual_size(int32_t *out_w, int32_t *out_h);
 
 #ifdef __cplusplus

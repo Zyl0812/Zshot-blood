@@ -153,6 +153,7 @@ struct MonitorRec {
     IDXGIOutput *output = nullptr;
     LUID adapter_luid{};
     bool has_luid = false;
+    DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
     wchar_t gdi_device[32]{};
 };
 
@@ -164,6 +165,8 @@ struct DupSlot {
     uint32_t w = 0;
     uint32_t h = 0;
     bool is_hdr = false;
+    DXGI_MODE_ROTATION mon_rotation = DXGI_MODE_ROTATION_IDENTITY;
+    DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
     IDXGIOutputDuplication *dup = nullptr;
     ID3D11Texture2D *cached_gpu = nullptr;
     bool has_valid_cache = false;
@@ -177,6 +180,7 @@ struct GpuPipeline {
     ID3D11PixelShader *ps_copy = nullptr;
     ID3D11PixelShader *ps_white_lift = nullptr;
     ID3D11SamplerState *sampler = nullptr;
+    ID3D11SamplerState *point_sampler = nullptr;
     ID3D11Buffer *cbuffer = nullptr;
     LUID adapter_luid{};
 };
@@ -197,6 +201,9 @@ static bool init_gpu_shaders(GpuPipeline &g) {
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(g.device->CreateSamplerState(&sd, &g.sampler))) return false;
 
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    if (FAILED(g.device->CreateSamplerState(&sd, &g.point_sampler))) return false;
+
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = 16;
     bd.Usage = D3D11_USAGE_DYNAMIC;
@@ -209,6 +216,7 @@ static bool init_gpu_shaders(GpuPipeline &g) {
 
 static void release_gpu_pipeline(GpuPipeline &g) {
     safe_release(g.cbuffer);
+    safe_release(g.point_sampler);
     safe_release(g.sampler);
     safe_release(g.ps_white_lift);
     safe_release(g.ps_copy);
@@ -239,13 +247,21 @@ static ID3D11Texture2D *create_tex2d(
 
 enum class BlitMode { Copy, Tonemap, WhiteLift };
 
+struct BlitCB {
+    float sdr_white;
+    uint32_t rot; // DXGI_MODE_ROTATION: 1=IDENTITY, 2=ROTATE90, 3=ROTATE180, 4=ROTATE270
+    float pad0;
+    float pad1;
+};
+
 static bool gpu_blit(
     GpuPipeline &g,
     ID3D11Texture2D *src,
     ID3D11Texture2D *dst,
     uint32_t dst_x, uint32_t dst_y, uint32_t w, uint32_t h,
     BlitMode mode,
-    float sdr_white_nits
+    float sdr_white_nits,
+    uint32_t rotation = static_cast<uint32_t>(DXGI_MODE_ROTATION_IDENTITY)
 ) {
     if (!g.device || !g.ctx || !src || !dst) return false;
     ID3D11ShaderResourceView *srv = nullptr;
@@ -256,11 +272,16 @@ static bool gpu_blit(
         return false;
     }
 
-    if (mode != BlitMode::Copy && g.cbuffer) {
+    if (g.cbuffer) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(g.ctx->Map(g.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            float cb[4] = { (sdr_white_nits > 1.0f) ? sdr_white_nits : 1.0f, 0.0f, 0.0f, 0.0f };
-            memcpy(mapped.pData, cb, sizeof(cb));
+            BlitCB cb{
+                (sdr_white_nits > 1.0f) ? sdr_white_nits : 1.0f,
+                rotation,
+                0.0f,
+                0.0f
+            };
+            memcpy(mapped.pData, &cb, sizeof(cb));
             g.ctx->Unmap(g.cbuffer, 0);
         }
     }
@@ -276,6 +297,7 @@ static bool gpu_blit(
     g.ctx->RSSetViewports(1, &vp);
     g.ctx->OMSetRenderTargets(1, &rtv, nullptr);
     g.ctx->VSSetShader(g.vs, nullptr, 0);
+    g.ctx->VSSetConstantBuffers(0, 1, &g.cbuffer);
     ID3D11PixelShader *ps = (mode == BlitMode::Tonemap) ? g.ps_tonemap :
                             (mode == BlitMode::WhiteLift) ? g.ps_white_lift : g.ps_copy;
     g.ctx->PSSetShader(ps, nullptr, 0);
@@ -283,7 +305,8 @@ static bool gpu_blit(
         g.ctx->PSSetConstantBuffers(0, 1, &g.cbuffer);
     }
     g.ctx->PSSetShaderResources(0, 1, &srv);
-    g.ctx->PSSetSamplers(0, 1, &g.sampler);
+    ID3D11SamplerState *samp = (mode == BlitMode::Copy && g.point_sampler) ? g.point_sampler : g.sampler;
+    g.ctx->PSSetSamplers(0, 1, &samp);
     g.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.ctx->Draw(3, 0);
 
@@ -606,13 +629,14 @@ static void refresh_monitors_locked(CaptureCtx *c) {
     EnumMonBag bag{};
     EnumDisplayMonitors(nullptr, nullptr, enum_mon_proc, reinterpret_cast<LPARAM>(&bag));
 
-    // Enumerate DXGI outputs to get HDR ColorSpace, Adapter LUID, AttachedToDesktop.
+    // Enumerate DXGI outputs to get HDR ColorSpace, Adapter LUID, AttachedToDesktop, Rotation.
     struct DxOut {
         IDXGIOutput *out;
         RECT rc;
         bool hdr;
         bool attached;
         LUID luid;
+        DXGI_MODE_ROTATION rotation;
     };
     DxOut dxouts[kMaxMonitors * 2]{};
     uint32_t dx_n = 0;
@@ -656,7 +680,9 @@ static void refresh_monitors_locked(CaptureCtx *c) {
                         }
                         o6->Release();
                     }
-                    dxouts[dx_n++] = DxOut{ o, od.DesktopCoordinates, is_hdr, od.AttachedToDesktop != FALSE, adesc.AdapterLuid };
+                    DXGI_MODE_ROTATION rot = (od.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED)
+                        ? od.Rotation : DXGI_MODE_ROTATION_IDENTITY;
+                    dxouts[dx_n++] = DxOut{ o, od.DesktopCoordinates, is_hdr, od.AttachedToDesktop != FALSE, adesc.AdapterLuid, rot };
                 } else {
                     o->Release();
                 }
@@ -684,6 +710,7 @@ static void refresh_monitors_locked(CaptureCtx *c) {
         rec.info.h = r.bottom - r.top;
         rec.info.sdr_white_nits = kRefWhiteNits;
         rec.info.dpi_scale = 1.0f;
+        rec.rotation = DXGI_MODE_ROTATION_IDENTITY;
 
         MONITORINFOEXW mi{};
         mi.cbSize = sizeof(mi);
@@ -712,6 +739,7 @@ static void refresh_monitors_locked(CaptureCtx *c) {
                 rec.info.is_hdr = dxouts[di].hdr ? 1u : 0u;
                 rec.adapter_luid = dxouts[di].luid;
                 rec.has_luid = true;
+                rec.rotation = dxouts[di].rotation;
                 attached = dxouts[di].attached;
                 if (rec.adapter_luid.LowPart == c->gpu.adapter_luid.LowPart &&
                     rec.adapter_luid.HighPart == c->gpu.adapter_luid.HighPart) {
@@ -814,9 +842,10 @@ static DupSlot *find_or_create_dup_slot_locked(CaptureCtx *c, const MonitorRec &
         slot->hmonitor = hm;
     }
 
-    // Re-create duplication if dimensions or HDR mode changed
+    // Re-create duplication if dimensions, monitor rotation, or HDR mode changed
     if (slot->dup && (slot->w != static_cast<uint32_t>(mon.info.w) ||
                       slot->h != static_cast<uint32_t>(mon.info.h) ||
+                      slot->mon_rotation != mon.rotation ||
                       slot->is_hdr != hdr)) {
         safe_release(slot->dup);
         safe_release(slot->cached_gpu);
@@ -843,33 +872,84 @@ static DupSlot *find_or_create_dup_slot_locked(CaptureCtx *c, const MonitorRec &
             }
         }
         if (FAILED(hr) || !slot->dup) return nullptr;
+        DXGI_OUTDUPL_DESC dd{};
+        slot->dup->GetDesc(&dd);
+        DXGI_MODE_ROTATION dup_rot = (dd.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED)
+            ? dd.Rotation
+            : ((mon.rotation != DXGI_MODE_ROTATION_UNSPECIFIED) ? mon.rotation : DXGI_MODE_ROTATION_IDENTITY);
         slot->x = mon.info.x;
         slot->y = mon.info.y;
         slot->w = static_cast<uint32_t>(mon.info.w);
         slot->h = static_cast<uint32_t>(mon.info.h);
         slot->is_hdr = hdr;
+        slot->mon_rotation = mon.rotation;
+        slot->rotation = dup_rot;
         slot->has_valid_cache = false;
     }
     return slot;
 }
 
-static bool ensure_slot_cache_tex_locked(CaptureCtx *c, DupSlot *slot, ID3D11Texture2D *sample_tex) {
+static uint32_t effective_dup_rotation(const DupSlot *slot, const D3D11_TEXTURE2D_DESC &td) {
+    DXGI_MODE_ROTATION r = slot ? slot->rotation : DXGI_MODE_ROTATION_IDENTITY;
+    if (r == DXGI_MODE_ROTATION_ROTATE90 || r == DXGI_MODE_ROTATION_ROTATE270) {
+        // Standard Windows DXGI Duplication hands back an unrotated panel surface (mon.h x mon.w).
+        // If a virtual/custom driver already pre-rotated it to desktop size (mon.w x mon.h), do not double-rotate.
+        if (slot->w != slot->h && td.Width == slot->w && td.Height == slot->h) {
+            return static_cast<uint32_t>(DXGI_MODE_ROTATION_IDENTITY);
+        }
+        return static_cast<uint32_t>(r);
+    }
+    if (r == DXGI_MODE_ROTATION_ROTATE180) {
+        return static_cast<uint32_t>(DXGI_MODE_ROTATION_ROTATE180);
+    }
+    return static_cast<uint32_t>(DXGI_MODE_ROTATION_IDENTITY);
+}
+
+// Copies (or GPU-rotates when DXGI_MODE_ROTATION != IDENTITY) an acquired DXGI Duplication
+// surface into slot->cached_gpu in upright desktop orientation (slot->w x slot->h).
+static bool update_slot_cache_from_tex_locked(CaptureCtx *c, DupSlot *slot, ID3D11Texture2D *src_tex) {
     D3D11_TEXTURE2D_DESC sd{};
-    sample_tex->GetDesc(&sd);
+    src_tex->GetDesc(&sd);
+    uint32_t eff_rot = effective_dup_rotation(slot, sd);
+    bool swap_wh = (eff_rot == static_cast<uint32_t>(DXGI_MODE_ROTATION_ROTATE90) ||
+                    eff_rot == static_cast<uint32_t>(DXGI_MODE_ROTATION_ROTATE270));
+    uint32_t dst_w = swap_wh ? sd.Height : sd.Width;
+    uint32_t dst_h = swap_wh ? sd.Width : sd.Height;
+
     if (slot->cached_gpu) {
         D3D11_TEXTURE2D_DESC cd{};
         slot->cached_gpu->GetDesc(&cd);
-        if (cd.Width == sd.Width && cd.Height == sd.Height && cd.Format == sd.Format) {
-            return true;
+        if (cd.Width != dst_w || cd.Height != dst_h || cd.Format != sd.Format) {
+            safe_release(slot->cached_gpu);
         }
-        safe_release(slot->cached_gpu);
     }
-    slot->cached_gpu = create_tex2d(
-        c->gpu.device, sd.Width, sd.Height, sd.Format,
-        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
-        D3D11_USAGE_DEFAULT, 0
-    );
-    return slot->cached_gpu != nullptr;
+    if (!slot->cached_gpu) {
+        slot->cached_gpu = create_tex2d(
+            c->gpu.device, dst_w, dst_h, sd.Format,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+            D3D11_USAGE_DEFAULT, 0
+        );
+        if (!slot->cached_gpu) return false;
+    }
+
+    if (eff_rot == static_cast<uint32_t>(DXGI_MODE_ROTATION_IDENTITY)) {
+        c->gpu.ctx->CopyResource(slot->cached_gpu, src_tex);
+        return true;
+    }
+    ID3D11Texture2D *srv_tex = src_tex;
+    ID3D11Texture2D *tmp_srv = nullptr;
+    if ((sd.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) {
+        tmp_srv = create_tex2d(
+            c->gpu.device, sd.Width, sd.Height, sd.Format,
+            D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0
+        );
+        if (!tmp_srv) return false;
+        c->gpu.ctx->CopyResource(tmp_srv, src_tex);
+        srv_tex = tmp_srv;
+    }
+    bool ok = gpu_blit(c->gpu, srv_tex, slot->cached_gpu, 0, 0, dst_w, dst_h, BlitMode::Copy, kRefWhiteNits, eff_rot);
+    safe_release(tmp_srv);
+    return ok;
 }
 
 // Persistent warm DXGI Desktop Duplication grab (~0.2 - 2 ms warm!).
@@ -908,9 +988,7 @@ static ID3D11Texture2D *grab_dxgi_dup_locked(
                 if (fi.LastPresentTime.QuadPart != 0 && res) {
                     ID3D11Texture2D *tex = nullptr;
                     if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&tex))) && tex) {
-                        if (ensure_slot_cache_tex_locked(c, slot, tex)) {
-                            c->gpu.ctx->CopyResource(slot->cached_gpu, tex);
-                        }
+                        (void)update_slot_cache_from_tex_locked(c, slot, tex);
                         tex->Release();
                     }
                 }
@@ -949,8 +1027,7 @@ static ID3D11Texture2D *grab_dxgi_dup_locked(
             if (fi.LastPresentTime.QuadPart != 0 && res) {
                 ID3D11Texture2D *tex = nullptr;
                 if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&tex))) && tex) {
-                    if (ensure_slot_cache_tex_locked(c, slot, tex)) {
-                        c->gpu.ctx->CopyResource(slot->cached_gpu, tex);
+                    if (update_slot_cache_from_tex_locked(c, slot, tex)) {
                         slot->has_valid_cache = true;
                         got_frame = true;
                     }
@@ -1438,6 +1515,8 @@ int32_t zshot_cap_capture(uint64_t ctx, uint64_t target_hmonitor, ZshotFrameInfo
     struct Piece {
         int32_t mx;
         int32_t my;
+        uint32_t mw;
+        uint32_t mh;
         ID3D11Texture2D *tex;
         bool owned;
         bool is_hdr;
@@ -1480,7 +1559,9 @@ int32_t zshot_cap_capture(uint64_t ctx, uint64_t target_hmonitor, ZshotFrameInfo
         }
 
         if (tex) {
-            pieces[piece_n++] = Piece{ mon->info.x, mon->info.y, tex, tex_owned, tex_hdr };
+            uint32_t mw = (mon->info.w > 1) ? static_cast<uint32_t>(mon->info.w) : 1u;
+            uint32_t mh = (mon->info.h > 1) ? static_cast<uint32_t>(mon->info.h) : 1u;
+            pieces[piece_n++] = Piece{ mon->info.x, mon->info.y, mw, mh, tex, tex_owned, tex_hdr };
         }
     }
 
@@ -1549,14 +1630,19 @@ int32_t zshot_cap_capture(uint64_t ctx, uint64_t target_hmonitor, ZshotFrameInfo
                     clear_rtv->Release();
                 }
                 for (uint32_t p = 0; p < piece_n; ++p) {
-                    uint32_t dx = (pieces[p].mx > origin_x) ? static_cast<uint32_t>(pieces[p].mx - origin_x) : 0u;
-                    uint32_t dy = (pieces[p].my > origin_y) ? static_cast<uint32_t>(pieces[p].my - origin_y) : 0u;
+                    int64_t rx = static_cast<int64_t>(pieces[p].mx) - static_cast<int64_t>(origin_x);
+                    int64_t ry = static_cast<int64_t>(pieces[p].my) - static_cast<int64_t>(origin_y);
+                    uint32_t dx = (rx > 0) ? static_cast<uint32_t>(rx) : 0u;
+                    uint32_t dy = (ry > 0) ? static_cast<uint32_t>(ry) : 0u;
+                    D3D11_TEXTURE2D_DESC pd{};
+                    pieces[p].tex->GetDesc(&pd);
                     if (any_hdr && !pieces[p].is_hdr) {
-                        D3D11_TEXTURE2D_DESC pd{};
-                        pieces[p].tex->GetDesc(&pd);
-                        gpu_blit(c->gpu, pieces[p].tex, comp, dx, dy, pd.Width, pd.Height, BlitMode::WhiteLift, sdr_white);
-                    } else {
+                        gpu_blit(c->gpu, pieces[p].tex, comp, dx, dy, pieces[p].mw, pieces[p].mh, BlitMode::WhiteLift, sdr_white);
+                    } else if (pd.Width == pieces[p].mw && pd.Height == pieces[p].mh &&
+                               dx + pd.Width <= width && dy + pd.Height <= height) {
                         c->gpu.ctx->CopySubresourceRegion(comp, 0, dx, dy, 0, pieces[p].tex, 0, nullptr);
+                    } else {
+                        gpu_blit(c->gpu, pieces[p].tex, comp, dx, dy, pieces[p].mw, pieces[p].mh, BlitMode::Copy, kRefWhiteNits);
                     }
                 }
                 ok = gpu_blit(
@@ -1924,6 +2010,165 @@ int32_t zshot_cap_warp_shader_test(void) {
     safe_release(stg);
     safe_release(disp);
     safe_release(comp);
+    safe_release(src);
+    release_gpu_pipeline(g);
+    return pass ? 1 : 0;
+}
+
+// WARP rotation test: verifies all 4 DXGI_MODE_ROTATION modes (IDENTITY/90/180/270) on an
+// asymmetric 64x32 -> 32x64 texture (BGRA8 + HDR FP16 >1.0 scRGB) and negative-origin portrait compositing.
+int32_t zshot_cap_warp_rotation_test(void) {
+    GpuPipeline g{};
+    D3D_FEATURE_LEVEL fl_in = D3D_FEATURE_LEVEL_11_0;
+    D3D_FEATURE_LEVEL fl_out{};
+    if (FAILED(D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            &fl_in, 1, D3D11_SDK_VERSION, &g.device, &fl_out, &g.ctx))) {
+        return 0;
+    }
+    if (!init_gpu_shaders(g)) {
+        release_gpu_pipeline(g);
+        return 0;
+    }
+
+    const uint32_t SW = 64u, SH = 32u;
+    uint8_t src_bgra[SW * SH * 4u];
+    memset(src_bgra, 0x20, sizeof(src_bgra));
+    for (uint32_t i = 3u; i < sizeof(src_bgra); i += 4u) src_bgra[i] = 255u;
+
+    auto set_px = [&](uint32_t x, uint32_t y, uint8_t b, uint8_t gr, uint8_t r) {
+        size_t o = (static_cast<size_t>(y) * SW + x) * 4u;
+        src_bgra[o + 0u] = b;
+        src_bgra[o + 1u] = gr;
+        src_bgra[o + 2u] = r;
+        src_bgra[o + 3u] = 255u;
+    };
+    // 4 distinct corners + 1 asymmetric interior marker (10, 5)
+    set_px(0u, 0u, 0u, 0u, 255u);       // TL = RED
+    set_px(SW - 1u, 0u, 0u, 255u, 0u);  // TR = GREEN
+    set_px(0u, SH - 1u, 255u, 0u, 0u);  // BL = BLUE
+    set_px(SW - 1u, SH - 1u, 0u, 255u, 255u); // BR = YELLOW
+    set_px(10u, 5u, 255u, 0u, 255u);    // (10,5) = MAGENTA
+
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = SW;
+    sd.Height = SH;
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_DEFAULT;
+    sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA srd{ src_bgra, SW * 4u, 0 };
+
+    ID3D11Texture2D *src = nullptr;
+    bool pass = SUCCEEDED(g.device->CreateTexture2D(&sd, &srd, &src)) && src != nullptr;
+
+    auto check_rot = [&](uint32_t rot, uint32_t dw, uint32_t dh,
+                         uint8_t tl_b, uint8_t tl_g, uint8_t tl_r,
+                         uint8_t tr_b, uint8_t tr_g, uint8_t tr_r,
+                         uint8_t bl_b, uint8_t bl_g, uint8_t bl_r,
+                         uint8_t br_b, uint8_t br_g, uint8_t br_r,
+                         uint32_t mx, uint32_t my) -> bool {
+        ID3D11Texture2D *dst = create_tex2d(g.device, dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0);
+        ID3D11Texture2D *stg = create_tex2d(g.device, dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM,
+            0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
+        bool ok = false;
+        if (dst && stg && gpu_blit(g, src, dst, 0, 0, dw, dh, BlitMode::Copy, kRefWhiteNits, rot)) {
+            g.ctx->CopyResource(stg, dst);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(g.ctx->Map(stg, 0, D3D11_MAP_READ, 0, &m))) {
+                const uint8_t *p = static_cast<const uint8_t *>(m.pData);
+                auto eq = [&](uint32_t x, uint32_t y, uint8_t b, uint8_t gr, uint8_t r) {
+                    const uint8_t *px = p + static_cast<size_t>(y) * m.RowPitch + static_cast<size_t>(x) * 4u;
+                    return px[0] == b && px[1] == gr && px[2] == r && px[3] == 255u;
+                };
+                ok = eq(0u, 0u, tl_b, tl_g, tl_r) &&
+                     eq(dw - 1u, 0u, tr_b, tr_g, tr_r) &&
+                     eq(0u, dh - 1u, bl_b, bl_g, bl_r) &&
+                     eq(dw - 1u, dh - 1u, br_b, br_g, br_r) &&
+                     eq(mx, my, 255u, 0u, 255u);
+                g.ctx->Unmap(stg, 0);
+            }
+        }
+        safe_release(stg);
+        safe_release(dst);
+        return ok;
+    };
+
+    // 1. IDENTITY (64x32): TL=R, TR=G, BL=B, BR=Y, magenta=(10, 5)
+    if (pass) pass = check_rot(1u, 64u, 32u, 0,0,255, 0,255,0, 255,0,0, 0,255,255, 10u, 5u);
+    // 2. ROTATE90 (32x64, 90 deg CW): sx=dy, sy=31-dx -> TL=BL(B), TR=TL(R), BL=BR(Y), BR=TR(G), magenta=(26, 10)
+    if (pass) pass = check_rot(2u, 32u, 64u, 255,0,0, 0,0,255, 0,255,255, 0,255,0, 26u, 10u);
+    // 3. ROTATE180 (64x32, 180 deg): sx=63-dx, sy=31-dy -> TL=BR(Y), TR=BL(B), BL=TR(G), BR=TL(R), magenta=(53, 26)
+    if (pass) pass = check_rot(3u, 64u, 32u, 0,255,255, 255,0,0, 0,255,0, 0,0,255, 53u, 26u);
+    // 4. ROTATE270 (32x64, 270 deg CW / 90 deg CCW): sx=63-dy, sy=dx -> TL=TR(G), TR=BR(Y), BL=TL(R), BR=BL(B), magenta=(5, 53)
+    if (pass) pass = check_rot(4u, 32u, 64u, 0,255,0, 0,255,255, 0,0,255, 255,0,0, 5u, 53u);
+
+    // 5. HDR FP16 ROTATE270 round-trip + negative-origin (-32, 0) portrait + (0, 0) landscape composite (96x64)
+    if (pass) {
+        ID3D11Texture2D *src_fp16 = create_tex2d(g.device, SW, SH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0);
+        ID3D11Texture2D *rot_fp16 = create_tex2d(g.device, SH, SW, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0);
+        ID3D11Texture2D *comp = create_tex2d(g.device, 96u, 64u, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0);
+        ID3D11Texture2D *disp = create_tex2d(g.device, 96u, 64u, DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0);
+        ID3D11Texture2D *stg = create_tex2d(g.device, 96u, 64u, DXGI_FORMAT_B8G8R8A8_UNORM,
+            0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
+        bool hdr_ok = false;
+        if (src_fp16 && rot_fp16 && comp && disp && stg) {
+            const float sdr_white = 200.0f;
+            // Lift BGRA -> FP16 (>1.0 scRGB!), rotate 270 deg CW (90 deg CCW) in FP16 -> upright 32x64
+            if (gpu_blit(g, src, src_fp16, 0, 0, SW, SH, BlitMode::WhiteLift, sdr_white, 1u) &&
+                gpu_blit(g, src_fp16, rot_fp16, 0, 0, SH, SW, BlitMode::Copy, kRefWhiteNits, 4u)) {
+                ID3D11RenderTargetView *crtv = nullptr;
+                if (SUCCEEDED(g.device->CreateRenderTargetView(comp, nullptr, &crtv)) && crtv) {
+                    const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                    g.ctx->ClearRenderTargetView(crtv, black);
+                    crtv->Release();
+                }
+                // Composite portrait monitor at (-32, 0) -> dx=0 and landscape monitor at (0, 0) -> dx=32 (origin_x=-32)
+                g.ctx->CopySubresourceRegion(comp, 0, 0u, 0u, 0, rot_fp16, 0, nullptr);
+                g.ctx->CopySubresourceRegion(comp, 0, 32u, 0u, 0, src_fp16, 0, nullptr);
+                if (gpu_blit(g, comp, disp, 0, 0, 96u, 64u, BlitMode::Tonemap, sdr_white, 1u)) {
+                    g.ctx->CopyResource(stg, disp);
+                    D3D11_MAPPED_SUBRESOURCE m{};
+                    if (SUCCEEDED(g.ctx->Map(stg, 0, D3D11_MAP_READ, 0, &m))) {
+                        const uint8_t *p = static_cast<const uint8_t *>(m.pData);
+                        auto near_px = [&](uint32_t x, uint32_t y, uint8_t b, uint8_t gr, uint8_t r) {
+                            const uint8_t *px = p + static_cast<size_t>(y) * m.RowPitch + static_cast<size_t>(x) * 4u;
+                            return abs(static_cast<int>(px[0]) - static_cast<int>(b)) <= 2 &&
+                                   abs(static_cast<int>(px[1]) - static_cast<int>(gr)) <= 2 &&
+                                   abs(static_cast<int>(px[2]) - static_cast<int>(r)) <= 2 &&
+                                   px[3] == 255u;
+                        };
+                        // Left portrait monitor (0..31, 0..63): ROTATE270 -> TL=GREEN, TR=YELLOW, BL=RED, BR=BLUE, (5,53)=MAGENTA
+                        // Right landscape monitor (32..95, 0..31): IDENTITY -> (32,0)=RED, (95,0)=GREEN
+                        // Unoccupied gap (60, 50): cleared black (0,0,0,255)
+                        hdr_ok = near_px(0u, 0u, 0, 255, 0) &&
+                                 near_px(31u, 0u, 0, 255, 255) &&
+                                 near_px(0u, 63u, 0, 0, 255) &&
+                                 near_px(31u, 63u, 255, 0, 0) &&
+                                 near_px(5u, 53u, 255, 0, 255) &&
+                                 near_px(32u, 0u, 0, 0, 255) &&
+                                 near_px(95u, 0u, 0, 255, 0) &&
+                                 near_px(60u, 50u, 0, 0, 0);
+                        g.ctx->Unmap(stg, 0);
+                    }
+                }
+            }
+        }
+        safe_release(stg);
+        safe_release(disp);
+        safe_release(comp);
+        safe_release(rot_fp16);
+        safe_release(src_fp16);
+        pass = hdr_ok;
+    }
+
     safe_release(src);
     release_gpu_pipeline(g);
     return pass ? 1 : 0;
